@@ -332,7 +332,7 @@ def solve_unbalanced_sinkhorn(L0, Lfg, cand, w, bcap, active, gamma: float, vini
 def accumulate_moments_and_gaussians(
     coords, w, prior, cand, pfg, mu_init,
     sigma_iso: float, kappa_prior: float, active,
-    do_prune: bool, n_pr: int, min_cell_mass: float, n_threads: int = 1,
+    do_prune: bool, n_pr: int, min_cell_mass: float, min_mass_pr: float, n_threads: int = 1,
 ):
     _ = n_threads
     n, k_cand = cand.shape
@@ -363,7 +363,6 @@ def accumulate_moments_and_gaussians(
     var0 = max(sigma_iso * sigma_iso, 1e-4)
     w_init = nu0 * kappa_prior
     eye = np.eye(dim, dtype=np.float64)
-    min_mass_pr = (1.0 - kappa_prior) * min_cell_mass + kappa_prior * 1.0
     mu = np.empty((n_cells, dim), dtype=np.float64)
     prec = np.empty((n_cells, dim, dim), dtype=np.float64)
     logdet = np.empty(n_cells, dtype=np.float64)

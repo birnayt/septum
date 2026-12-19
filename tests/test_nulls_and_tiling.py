@@ -159,3 +159,104 @@ def test_unseen_null_shapes_exponential_ramp_and_step():
     ys = rng.uniform(0, 500, n)
     gs = rng.choice(100, n, p=p).astype(np.int32)
     assert septum.segment(xs, ys, gs, backend="cpu", n_threads=2).assigned_fraction < 0.05
+
+
+def test_v020_curved_gaussian_fake_nuclei_and_extreme_panels():
+    rng = np.random.default_rng(19)
+    n = 15000
+    p1 = _zipf(100, 1.1)
+    # Curved Gaussian cloud with fake circles centered on random transcripts
+    xg, yg = rng.normal(0, 100, n), rng.normal(0, 100, n)
+    gg = rng.choice(100, n, p=p1).astype(np.int32)
+    pr = np.zeros(n, dtype=np.int32)
+    cid = 1
+    for idx in rng.choice(n, 200, replace=False):
+        m = ((xg - xg[idx]) ** 2 + (yg - yg[idx]) ** 2 <= 36.0) & (pr == 0)
+        if m.sum() >= 3:
+            pr[m] = cid
+            cid += 1
+    assert septum.segment(xg, yg, gg, prior_cell_id=pr, backend="cpu", n_threads=2).n_cells == 0
+    # Extreme panel sizes G=8 and G=5000
+    xe, ye = rng.uniform(0, 500, n), rng.uniform(0, 500, n)
+    assert septum.segment(xe, ye, rng.choice(8, n, p=_zipf(8, 2.5)).astype(np.int32), backend="cpu", n_threads=2).n_cells == 0
+    assert septum.segment(xe, ye, rng.choice(5000, n, p=_zipf(5000, 1.2)).astype(np.int32), backend="cpu", n_threads=2).n_cells == 0
+
+
+def test_small_prior_cells_survive_in_dense_tissue():
+    """Regression test: small prior-anchored cells must not be pruned by the unanchored mass floor."""
+    rng = np.random.default_rng(42)
+    xs, ys, gs, yt, pr = [], [], [], [], []
+    centers = []
+    while len(centers) < 35:
+        cx, cy = rng.uniform(15, 245), rng.uniform(15, 245)
+        if all((cx - ax) ** 2 + (cy - ay) ** 2 >= 26 ** 2 for ax, ay in centers):
+            centers.append((cx, cy))
+    for i, (cx, cy) in enumerate(centers):
+        cid = i + 1
+        ntx, r, rn, ct = (700, 6.0, 4.0, 0) if i < 25 else (30, 3.0, 2.4, 1)
+        rad = r * np.sqrt(rng.uniform(0, 1, ntx))
+        ang = rng.uniform(0, 2 * np.pi, ntx)
+        xs.append(cx + rad * np.cos(ang))
+        ys.append(cy + rad * np.sin(ang))
+        gs.append(rng.integers(ct * 20, (ct + 1) * 20, ntx, dtype=np.int32))
+        yt.append(np.full(ntx, cid, np.int64))
+        pr.append(np.where(rad <= rn, cid, 0))
+    xs.append(rng.uniform(0, 260, 2500))
+    ys.append(rng.uniform(0, 260, 2500))
+    gs.append(rng.integers(0, 40, 2500, dtype=np.int32))
+    yt.append(np.zeros(2500, np.int64))
+    pr.append(np.zeros(2500, np.int64))
+    x, y, g = np.concatenate(xs), np.concatenate(ys), np.concatenate(gs)
+    y_true, prior = np.concatenate(yt), np.concatenate(pr)
+    res = septum.segment(x, y, g, prior_cell_id=prior, backend="cpu", n_threads=2)
+    rec = sum(1 for c in range(26, 36) if np.mean(res.cell_id[y_true == c] > 0) >= 0.5)
+    assert rec == 10
+
+
+def test_out_of_section_cytoplasm_cells_found_with_dense_nuclei():
+    """Regression test: cytoplasm-only cells (no nucleus in section) survive when nuclei are 2.3x-5.5x denser."""
+    for nuc_ratio in (2.3, 5.5):
+        rng = np.random.default_rng(77)
+        xs, ys, gs, yt, pr = [], [], [], [], []
+        ctrs = []
+        while len(ctrs) < 80:
+            cx, cy = rng.uniform(12, 248), rng.uniform(12, 248)
+            if all((cx - ax) ** 2 + (cy - ay) ** 2 >= 18 ** 2 for ax, ay in ctrs):
+                ctrs.append((cx, cy))
+        r_cell, r_nuc = 5.5, 2.6
+        n_cyto = 120
+        n_nuc = int(round(n_cyto * (r_nuc ** 2 / (r_cell ** 2 - r_nuc ** 2)) * nuc_ratio))
+        for i, (cx, cy) in enumerate(ctrs):
+            cid = i + 1
+            ct = i % 4
+            if i < 60:
+                rc = np.sqrt(rng.uniform(r_nuc ** 2, r_cell ** 2, n_cyto))
+                ac = rng.uniform(0, 2 * np.pi, n_cyto)
+                rn = r_nuc * np.sqrt(rng.uniform(0, 1, n_nuc))
+                an = rng.uniform(0, 2 * np.pi, n_nuc)
+                xs.extend([cx + rc * np.cos(ac), cx + rn * np.cos(an)])
+                ys.extend([cy + rc * np.sin(ac), cy + rn * np.sin(an)])
+                ntot = n_cyto + n_nuc
+                gs.append(rng.integers(ct * 15, (ct + 1) * 15, ntot, dtype=np.int32))
+                yt.append(np.full(ntot, cid, np.int64))
+                pr.extend([np.zeros(n_cyto, np.int64), np.full(n_nuc, cid, np.int64)])
+            else:
+                n_oo = int(round(n_cyto * (r_cell ** 2 / (r_cell ** 2 - r_nuc ** 2))))
+                rc = r_cell * np.sqrt(rng.uniform(0, 1, n_oo))
+                ac = rng.uniform(0, 2 * np.pi, n_oo)
+                xs.append(cx + rc * np.cos(ac))
+                ys.append(cy + rc * np.sin(ac))
+                gs.append(rng.integers(ct * 15, (ct + 1) * 15, n_oo, dtype=np.int32))
+                yt.append(np.full(n_oo, cid, np.int64))
+                pr.append(np.zeros(n_oo, np.int64))
+        n_bg = int(0.18 * sum(len(a) for a in xs))
+        xs.append(rng.uniform(0, 260, n_bg))
+        ys.append(rng.uniform(0, 260, n_bg))
+        gs.append(rng.integers(0, 60, n_bg, dtype=np.int32))
+        yt.append(np.zeros(n_bg, np.int64))
+        pr.append(np.zeros(n_bg, np.int64))
+        x, y, g = np.concatenate(xs), np.concatenate(ys), np.concatenate(gs)
+        y_true, prior = np.concatenate(yt), np.concatenate(pr)
+        res = septum.segment(x, y, g, prior_cell_id=prior, backend="cpu", n_threads=2)
+        found = sum(1 for c in range(61, 81) if np.mean(res.cell_id[y_true == c] > 0) >= 0.5)
+        assert found == 20, f"nuc_ratio={nuc_ratio} found only {found}/20"

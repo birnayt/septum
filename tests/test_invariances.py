@@ -55,3 +55,16 @@ def test_exact_symmetries_and_thread_determinism():
     sf_zero = septum.segment(x, y, g, prior_cell_id=np.zeros_like(pr), backend="cpu")
     assert np.array_equal(sf_none.cell_id, sf_zero.cell_id)
     assert np.array_equal(sf_none.posterior, sf_zero.posterior)
+
+
+def test_so2_rotation_above_probe_target():
+    import math
+    # N > 4,000 triggers radial-rank striding in correlation radius & local null
+    x, y, g, pr, _, _ = make_two_type_fixture(seed=91, n_cells=20, tx_per_cell=350, G=24)
+    assert len(x) > 4000
+    th = math.radians(37.0)
+    xr = x * math.cos(th) - y * math.sin(th)
+    yr = x * math.sin(th) + y * math.cos(th)
+    r0 = septum.segment(x, y, g, prior_cell_id=pr, backend="cpu", n_threads=2)
+    r37 = septum.segment(xr, yr, g, prior_cell_id=pr, backend="cpu", n_threads=2)
+    assert np.array_equal(canonicalize(r0.cell_id), canonicalize(r37.cell_id))

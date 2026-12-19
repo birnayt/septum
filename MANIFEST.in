@@ -1,4 +1,4 @@
-include LICENSE README.md CHANGELOG.md CITATION.cff METHOD.md CLAIM.md setup.py
-recursive-include src/septum *.py *.cpp *.hpp *.cu
-recursive-include figures *.png *.svg
+include LICENSE README.md METHOD.md C3_CONSTANT_AUDIT.md CLAIM.md CHANGELOG.md CITATION.cff pyproject.toml setup.py
+recursive-include src/septum *.py *.cpp
+recursive-include figures *.png
 recursive-include tests *.py

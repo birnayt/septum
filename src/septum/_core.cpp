@@ -1064,6 +1064,7 @@ accumulate_moments_and_gaussians(
     bool do_prune,
     int64_t n_pr,
     double min_cell_mass,
+    double min_mass_pr,
     int n_threads
 ) {
     const int64_t n = cand_arr.shape(0);
@@ -1102,7 +1103,6 @@ accumulate_moments_and_gaussians(
     const double w_init = nu0 * kappa_prior;
     const double ev_lo = 0.04 * var0;
     const double ev_hi = 16.0 * var0;
-    const double min_mass_pr = (1.0 - kappa_prior) * min_cell_mass + kappa_prior * 1.0;
 
     {
         py::gil_scoped_release release;

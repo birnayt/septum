@@ -182,8 +182,8 @@ def segment_tiled(
                 wsum = np.bincount(inv_u, weights=wu, minlength=n_u)
                 cx = np.bincount(inv_u, weights=wu * x_arr[sel_u], minlength=n_u) / np.maximum(wsum, _EPS)
                 cy = np.bincount(inv_u, weights=wu * y_arr[sel_u], minlength=n_u) / np.maximum(wsum, _EPS)
-                in_x = (cx >= x0) & ((cx < x1) | (tx == nx - 1))
-                in_y = (cy >= y0) & ((cy < y1) | (ty == ny - 1))
+                in_x = ((cx >= x0) | (tx == 0)) & ((cx < x1) | (tx == nx - 1))
+                in_y = ((cy >= y0) | (ty == 0)) & ((cy < y1) | (ty == ny - 1))
                 owned = in_x & in_y
                 if np.any(owned):
                     n_own = int(np.sum(owned))
