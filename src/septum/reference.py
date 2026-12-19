@@ -1,0 +1,587 @@
+"""Readable pure-Python/NumPy twin reference kernels for SEPTUM.
+
+Every function in this module matches the exact mathematical specification and
+array contract of the compiled C++20 backend (``septum._core``). It serves both
+as the standalone executable specification (``backend="reference"``) for
+differential testing and as an automatic fallback when the native extension is
+not compiled.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import scipy.sparse as sp
+
+_EPS = 1e-12
+_HUGE = 1e9
+_NEG_HUGE = -1e9
+
+
+def compute_density_and_smooth(d2, nn, w, k_d: int, h_kde: float, n_threads: int = 1):
+    _ = n_threads
+    n = nn.shape[0]
+    corr = float(k_d - 1) / float(k_d) if k_d > 1 else 1.0
+    inv_2h2 = 0.5 / (h_kde * h_kde)
+    lam = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        row_nn = nn[i]
+        keep = row_nn != i
+        nbrs = row_nn[keep][:k_d]
+        dists = d2[i][keep][:k_d]
+        wk = float(np.sum(w[nbrs]))
+        rk = max(float(dists[-1]) if len(dists) == k_d else 0.0, 1e-6)
+        lam[i] = max(wk * corr / (math.pi * rk * rk), _EPS)
+    log_lam = np.log(lam)
+    not_self = nn != np.arange(n)[:, None]
+    kw = np.where(not_self, w[nn] * np.exp(-d2 * d2 * inv_2h2), 0.0)
+    num = w * log_lam + np.sum(kw * log_lam[nn], axis=1)
+    den = w + np.sum(kw, axis=1)
+    return lam, num / np.maximum(den, _EPS)
+
+
+def pearson_homophily_sums(nn, g, w, wg, k_d: int, n_threads: int = 1):
+    _ = n_threads
+    n = nn.shape[0]
+    s_tot = w_tot = w2_tot = 0.0
+    for i in range(n):
+        nbrs = nn[i][nn[i] != i][:k_d]
+        ww = w[i] * w[nbrs]
+        hit = (g[nbrs] == g[i]).astype(np.float64) * wg[g[i]]
+        s_tot += float(np.sum(ww * hit))
+        w_tot += float(np.sum(ww))
+        w2_tot += float(np.sum(ww * ww))
+    return s_tot, w_tot, w2_tot
+
+
+def z_split_homophily_sums(nn, z, g, w, wg, k_d: int, dz_med: float, n_threads: int = 1):
+    _ = n_threads
+    n = nn.shape[0]
+    a1 = b1 = c1 = a2 = b2 = c2 = 0.0
+    for i in range(n):
+        nbrs = nn[i][nn[i] != i][:k_d]
+        ww = w[i] * w[nbrs]
+        hit = (g[nbrs] == g[i]).astype(np.float64) * wg[g[i]]
+        close = np.abs(z[i] - z[nbrs]) <= dz_med
+        a1 += float(np.sum(ww[close] * hit[close]))
+        b1 += float(np.sum(ww[close]))
+        c1 += float(np.sum((ww[close]) ** 2))
+        far = ~close
+        a2 += float(np.sum(ww[far] * hit[far]))
+        b2 += float(np.sum(ww[far]))
+        c2 += float(np.sum((ww[far]) ** 2))
+    return a1, b1, c1, a2, b2, c2
+
+
+def find_local_maxima_and_prior_cover(nn, score, prior, n_threads: int = 1):
+    _ = n_threads
+    n = nn.shape[0]
+    not_self = nn != np.arange(n)[:, None]
+    s_nbr = score[nn]
+    s_self = score[:, None]
+    better = not_self & ((s_nbr > s_self) | ((s_nbr == s_self) & (nn < np.arange(n)[:, None])))
+    is_max = ~np.any(better, axis=1)
+    has_pr = (prior > 0) | np.any(not_self & (prior[nn] > 0), axis=1)
+    return is_max.astype(np.bool_), has_pr.astype(np.bool_)
+
+
+def build_initial_candidates(anc_d, anc_c, cen_d, cen_c, prior, k_cand: int, has_anc: bool, n_threads: int = 1):
+    _ = n_threads
+    n = cen_c.shape[0]
+    cand = np.zeros((n, k_cand), dtype=np.int32)
+    ds = np.full((n, k_cand), _HUGE, dtype=np.float64)
+    hs = np.zeros((n, k_cand), dtype=np.bool_)
+    for i in range(n):
+        cnt = 0
+        pi = int(prior[i])
+        if pi > 0 and k_cand > 0:
+            cand[i, 0] = pi
+            ds[i, 0] = 0.0
+            hs[i, 0] = True
+            cnt = 1
+        if has_anc:
+            for c_raw, dc in zip(anc_c[i], anc_d[i]):
+                c = int(c_raw)
+                if c <= 0:
+                    continue
+                hit = np.flatnonzero(cand[i, :cnt] == c)
+                if hit.size > 0:
+                    s = int(hit[0])
+                    if dc < ds[i, s]:
+                        ds[i, s] = float(dc)
+                        hs[i, s] = True
+                elif cnt < k_cand:
+                    cand[i, cnt] = c
+                    ds[i, cnt] = float(dc)
+                    hs[i, cnt] = True
+                    cnt += 1
+        for c_raw, dc in zip(cen_c[i], cen_d[i]):
+            if cnt >= k_cand:
+                break
+            c = int(c_raw)
+            if c > 0 and not np.any(cand[i, :cnt] == c):
+                cand[i, cnt] = c
+                ds[i, cnt] = float(dc)
+                hs[i, cnt] = False
+                cnt += 1
+    return cand, ds, hs
+
+
+def seed_peak_owners(pk_seeds, nn, prior, n_pr: int, k_d: int, kappa_prior: float):
+    n = nn.shape[0]
+    owner = np.zeros(n, dtype=np.int32)
+    lim = min(k_d + 1, nn.shape[1])
+    allow_pr = kappa_prior < 0.5
+    for p_i, tx_p in enumerate(pk_seeds):
+        cid_p = n_pr + p_i + 1
+        for j in nn[tx_p, :lim]:
+            if owner[j] == 0 and (prior[j] == 0 or allow_pr):
+                owner[j] = cid_p
+    return owner
+
+
+def refresh_candidates_from_knn(nn, d_nn, cand, ds, hs, pfg, prior, active, n_threads: int = 1):
+    _ = n_threads
+    n, k_cand = cand.shape
+    lim = min(13, nn.shape[1])
+    valid = (cand > 0)
+    valid[valid] = active[cand[valid] - 1]
+    masked_p = np.where(valid, pfg, 0.0)
+    best_s = np.argmax(masked_p, axis=1)
+    rows = np.arange(n)
+    dom_p = masked_p[rows, best_s]
+    dom_c = np.where(dom_p > 0.0, cand[rows, best_s], 0)
+    dom_ds = np.where(dom_p > 0.0, ds[rows, best_s], _HUGE)
+    dom_hs = np.where(dom_p > 0.0, hs[rows, best_s], False)
+
+    ncand = np.where(valid, cand, 0).astype(np.int32)
+    nds = np.where(valid, ds, _HUGE).astype(np.float64)
+    nhs = np.where(valid, hs, False).astype(np.bool_)
+    npfg = np.where(valid, pfg, 0.0).astype(np.float64)
+
+    for i in range(n):
+        pi = int(prior[i])
+        slot_p = np.where(ncand[i] > 0, npfg[i], -1.0)
+        for m in range(lim):
+            j = int(nn[i, m])
+            if j == i:
+                continue
+            cj = int(dom_c[j])
+            if cj <= 0 or dom_p[j] < 0.25 or np.any(ncand[i] == cj):
+                continue
+            evictable = (slot_p < 0.05) & ~((ncand[i] == pi) & (pi > 0) & (active[pi - 1] if pi > 0 else False))
+            if not np.any(evictable):
+                continue
+            worst_s = int(np.argmin(np.where(evictable, slot_p, 1.0)))
+            ncand[i, worst_s] = cj
+            if dom_hs[j] and dom_ds[j] < 1e8:
+                nds[i, worst_s] = dom_ds[j] + d_nn[i, m]
+                nhs[i, worst_s] = True
+            else:
+                nds[i, worst_s] = _HUGE
+                nhs[i, worst_s] = False
+            npfg[i, worst_s] = 0.0
+            slot_p[worst_s] = dom_p[j] * 0.2
+    return ncand, nds, nhs, npfg
+
+
+def compute_kde_support(nn, d_nn, w, cand, p0, pfg, h_kde: float, n_threads: int = 1):
+    _ = n_threads
+    n, k_cand = cand.shape
+    k_top = min(3, k_cand)
+    inv_2h2 = 0.5 / (h_kde * h_kde)
+    masked = np.where(cand > 0, pfg, -1.0)
+    ord_t = np.argsort(-masked, axis=1, kind="mergesort")[:, :k_top]
+    rows = np.arange(n)[:, None]
+    top_p = np.maximum(masked[rows, ord_t], 0.0)
+    top_c = np.where(top_p > 0.0, cand[rows, ord_t], 0)
+
+    kde0 = np.zeros(n, dtype=np.float64)
+    kdefg = np.zeros((n, k_cand), dtype=np.float64)
+    kdez = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        for m, j in enumerate(nn[i]):
+            if j == i:
+                continue
+            kw = float(w[j]) * math.exp(-float(d_nn[i, m]) ** 2 * inv_2h2)
+            kdez[i] += kw
+            kde0[i] += kw * float(p0[j])
+            for t in range(k_top):
+                cj = int(top_c[j, t])
+                pj = float(top_p[j, t])
+                if cj <= 0 or pj <= 1e-4:
+                    break
+                hit = np.flatnonzero(cand[i] == cj)
+                if hit.size > 0:
+                    kdefg[i, int(hit[0])] += kw * pj
+    return kde0, kdefg, kdez
+
+
+def compute_log_affinities(
+    coords, g, w, prior, lam, cand, ds, pprev,
+    kde0, kdefg, kdez, use_kde: bool, active,
+    mu, prec, logdet, logdet_ref: float,
+    indptr, indices, data, cell_mn, cell_mc, cell_zn, cell_zc,
+    qtype, phitype, mnuc_g, mcyto_g, pbg,
+    alpha_within: float, use_gene: bool, sigma_surf: float,
+    kappa_prior: float, b_prior_bonus: float, log_lam_med: float,
+    lam_bg, r_dens: float, bf_gate, beta_kde: float,
+    n_threads: int = 1,
+):
+    _ = n_threads
+    n, k_cand = cand.shape
+    inv_2sig2 = 0.5 / max(sigma_surf * sigma_surf, 1e-8)
+    lam_bg_arr = np.asarray(lam_bg, dtype=np.float64)
+    bf_gate_arr = np.asarray(bf_gate, dtype=np.float64)
+    L0 = np.zeros(n, dtype=np.float64)
+    Lfg = np.full((n, k_cand), _NEG_HUGE, dtype=np.float64)
+    for i in range(n):
+        gi = int(g[i])
+        wi = float(w[i])
+        pi = int(prior[i])
+        is_nuc = pi > 0
+        log_lam_hat = log_lam_med + r_dens * (math.log(max(float(lam[i]), _EPS)) - log_lam_med)
+        base_fg = (log_lam_hat - math.log(max(float(lam_bg_arr[i]), _EPS))) + float(bf_gate_arr[i])
+        kz = max(float(kdez[i]), _EPS) if use_kde else 1.0
+        q0 = (float(kde0[i]) / kz) if use_kde else 0.0
+        m_comp_g = float(mnuc_g[gi] if is_nuc else mcyto_g[gi])
+        log_pbg = math.log(max(float(pbg[gi]), _EPS))
+        for s in range(k_cand):
+            c = int(cand[i, s])
+            if c <= 0 or not active[c - 1]:
+                continue
+            ci = c - 1
+            dx = coords[i] - mu[ci]
+            d2_mah = float(dx @ prec[ci] @ dx)
+            term_mah = -0.5 * d2_mah - 0.25 * (float(logdet[ci]) - logdet_ref)
+            if kappa_prior > 1e-6 and ds[i, s] < 1e8:
+                term_surf = -float(ds[i, s]) ** 2 * inv_2sig2
+                term_spatial = kappa_prior * term_surf + (1.0 - kappa_prior) * term_mah
+            else:
+                term_spatial = term_mah
+            term_kde = beta_kde * ((float(kdefg[i, s]) / kz) - q0) if use_kde else 0.0
+            term_gene = 0.0
+            if use_gene:
+                mu_cg = float(qtype[ci] @ phitype[:, gi])
+                s0, s1 = int(indptr[ci]), int(indptr[ci + 1])
+                pos = int(np.searchsorted(indices[s0:s1], gi))
+                n_cg = float(data[s0 + pos]) if (s0 + pos < s1 and indices[s0 + pos] == gi) else 0.0
+                loo = wi * float(pprev[i, s])
+                n_cg_loo = max(0.0, n_cg - loo)
+                mn_c = max(0.0, float(cell_mn[ci]) - (loo if is_nuc else 0.0))
+                mc_c = max(0.0, float(cell_mc[ci]) - (0.0 if is_nuc else loo))
+                denom_cg = mn_c * float(mnuc_g[gi]) + mc_c * float(mcyto_g[gi]) + alpha_within
+                theta_cg = (n_cg_loo + alpha_within * mu_cg) / max(denom_cg, _EPS)
+                z_norm = float(cell_zn[ci] if is_nuc else cell_zc[ci])
+                p_cg = (theta_cg * m_comp_g) / max(z_norm, _EPS)
+                term_gene = wi * (math.log(max(p_cg, _EPS)) - log_pbg)
+            Lfg[i, s] = base_fg + term_spatial + term_kde + term_gene + (b_prior_bonus if pi == c else 0.0)
+    return L0, Lfg
+
+
+def sinkhorn_col_mass(cand, pfg, w, n_cells: int):
+    mass = np.zeros(n_cells, dtype=np.float64)
+    n, k_cand = cand.shape
+    for i in range(n):
+        wi = float(w[i])
+        for s in range(k_cand):
+            c = int(cand[i, s])
+            if c > 0 and pfg[i, s] > 0.0:
+                mass[c - 1] += wi * float(pfg[i, s])
+    return mass
+
+
+def solve_unbalanced_sinkhorn(L0, Lfg, cand, w, bcap, active, gamma: float, vinit, has_vinit: bool, max_iter: int, tol: float, n_threads: int = 1):
+    _ = n_threads
+    n, k_cand = cand.shape
+    n_cells = len(bcap)
+    v = vinit.copy() if has_vinit else np.zeros(n_cells, dtype=np.float64)
+    v[~active] = _NEG_HUGE
+    log_b = np.log(np.maximum(bcap, 1.0))
+    P0 = np.empty(n, dtype=np.float64)
+    Pfg = np.empty((n, k_cand), dtype=np.float64)
+
+    def _rows():
+        pos = cand > 0
+        vals = np.where(pos, Lfg + v[np.maximum(cand - 1, 0)], -np.inf)
+        mx = np.maximum(L0, np.max(vals, axis=1))
+        e0 = np.exp(L0 - mx)
+        shift = vals - mx[:, None]
+        efg = np.where(pos & (shift > -60.0), np.exp(np.maximum(shift, -60.0)), 0.0)
+        inv_s = 1.0 / np.maximum(e0 + np.sum(efg, axis=1), 1e-300)
+        P0[:] = e0 * inv_s
+        Pfg[:] = efg * inv_s[:, None]
+
+    n_it = 0
+    for it in range(max_iter):
+        n_it = it + 1
+        _rows()
+        if gamma <= 1e-6 or n_cells == 0:
+            break
+        mass = sinkhorn_col_mass(cand, Pfg, w, n_cells)
+        vn = np.minimum(gamma * (v + log_b - np.log(np.maximum(mass, 1e-30))), 0.0)
+        vn[~active] = _NEG_HUGE
+        diff = float(np.max(np.abs(vn[active] - v[active]))) if np.any(active) else 0.0
+        v = vn
+        if diff < tol:
+            _rows()
+            break
+    return P0, Pfg, v, n_it
+
+
+def accumulate_moments_and_gaussians(
+    coords, w, prior, cand, pfg, mu_init,
+    sigma_iso: float, kappa_prior: float, active,
+    do_prune: bool, n_pr: int, min_cell_mass: float, n_threads: int = 1,
+):
+    _ = n_threads
+    n, k_cand = cand.shape
+    n_cells, dim = mu_init.shape
+    mn = np.zeros(n_cells, dtype=np.float64)
+    mc = np.zeros(n_cells, dtype=np.float64)
+    sx = np.zeros((n_cells, dim), dtype=np.float64)
+    sxx = np.zeros((n_cells, dim, dim), dtype=np.float64)
+    for i in range(n):
+        wi = float(w[i])
+        is_nuc = prior[i] > 0
+        xi = coords[i]
+        xxi = np.outer(xi, xi)
+        for s in range(k_cand):
+            c = int(cand[i, s])
+            p = float(pfg[i, s])
+            if c > 0 and p > 1e-8:
+                ci = c - 1
+                wp = wi * p
+                if is_nuc:
+                    mn[ci] += wp
+                else:
+                    mc[ci] += wp
+                sx[ci] += wp * xi
+                sxx[ci] += wp * xxi
+
+    nu0 = float(dim + 4)
+    var0 = max(sigma_iso * sigma_iso, 1e-4)
+    w_init = nu0 * kappa_prior
+    eye = np.eye(dim, dtype=np.float64)
+    min_mass_pr = (1.0 - kappa_prior) * min_cell_mass + kappa_prior * 1.0
+    mu = np.empty((n_cells, dim), dtype=np.float64)
+    prec = np.empty((n_cells, dim, dim), dtype=np.float64)
+    logdet = np.empty(n_cells, dtype=np.float64)
+    for ci in range(n_cells):
+        mass = mn[ci] + mc[ci]
+        if do_prune:
+            floor_m = min_mass_pr if ci < n_pr else min_cell_mass
+            if mass < floor_m:
+                active[ci] = False
+        if (not active[ci]) or mass <= 1e-6:
+            mu[ci] = mu_init[ci]
+            prec[ci] = eye / var0
+            logdet[ci] = float(dim) * math.log(var0)
+            continue
+        mu[ci] = (sx[ci] + w_init * mu_init[ci]) / (mass + w_init)
+        mx = sx[ci] / mass
+        cov = sxx[ci] / mass - np.outer(mx, mx)
+        cov = 0.5 * (cov + cov.T)
+        cov_reg = (mass * cov + nu0 * var0 * eye) / (mass + nu0)
+        ev, V = np.linalg.eigh(cov_reg)
+        ev = np.clip(ev, 0.04 * var0, 16.0 * var0)
+        prec[ci] = (V / ev[None, :]) @ V.T
+        logdet[ci] = float(np.sum(np.log(ev)))
+    return mn, mc, mu, prec, logdet
+
+
+def accumulate_gene_pools(g, w, prior, p0, area_capped, n_genes: int):
+    gn = np.zeros(n_genes, dtype=np.float64)
+    gc = np.zeros(n_genes, dtype=np.float64)
+    gb = np.zeros(n_genes, dtype=np.float64)
+    area_bg = 0.0
+    for i in range(len(g)):
+        gi = int(g[i])
+        wi = float(w[i])
+        p = float(p0[i])
+        gb[gi] += wi * p
+        if prior[i] > 0:
+            gn[gi] += wi * (1.0 - p)
+        else:
+            gc[gi] += wi * (1.0 - p)
+        area_bg += p * float(area_capped[i])
+    return gn, gc, gb, area_bg
+
+
+def build_cell_gene_csr(cand, pfg, g, w, n_cells: int, n_threads: int = 1):
+    _ = n_threads
+    n, k_cand = cand.shape
+    fc = cand.ravel()
+    fp = pfg.ravel()
+    mask = (fc > 0) & (fp > 1e-4)
+    if not np.any(mask):
+        return np.zeros(n_cells + 1, dtype=np.int32), np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float64)
+    rows = (fc[mask] - 1).astype(np.int64)
+    tidx = np.flatnonzero(mask) // k_cand
+    cols = g[tidx].astype(np.int64)
+    vals = w[tidx] * fp[mask]
+    n_genes = int(cols.max()) + 1
+    key = rows * n_genes + cols
+    order = np.argsort(key, kind="mergesort")
+    ks = key[order]
+    vs = vals[order]
+    starts = np.concatenate(([0], np.flatnonzero(ks[1:] != ks[:-1]) + 1))
+    uk = ks[starts]
+    uv = np.add.reduceat(vs, starts)
+    ur = (uk // n_genes).astype(np.int32)
+    uc = (uk % n_genes).astype(np.int32)
+    mat = sp.csr_matrix((uv, (ur, uc)), shape=(n_cells, n_genes), dtype=np.float64)
+    mat.sort_indices()
+    return mat.indptr.astype(np.int32), mat.indices.astype(np.int32), mat.data.astype(np.float64)
+
+
+def weighted_surface_sums(prior, w, pfg, ds, hs):
+    cyto = (prior == 0)[:, None] & hs & (pfg > 0.0)
+    wp = w[:, None] * np.where(cyto, pfg, 0.0)
+    return float(np.sum(wp)), float(np.sum(wp * ds * ds))
+
+
+def remap_merged_candidates(cand, pfg, ds, hs, parent, n_threads: int = 1):
+    _ = n_threads
+    n, k_cand = cand.shape
+    for i in range(n):
+        for s in range(k_cand):
+            c = int(cand[i, s])
+            if c <= 0:
+                continue
+            rc = int(parent[c - 1]) + 1
+            if rc == c:
+                continue
+            hit = np.flatnonzero(cand[i] == rc)
+            if hit.size > 0:
+                f = int(hit[0])
+                pfg[i, f] += pfg[i, s]
+                if hs[i, s] and ((not hs[i, f]) or ds[i, s] < ds[i, f]):
+                    ds[i, f] = ds[i, s]
+                    hs[i, f] = True
+                cand[i, s] = 0
+                pfg[i, s] = 0.0
+                ds[i, s] = _HUGE
+                hs[i, s] = False
+            else:
+                cand[i, s] = rc
+
+
+def argmax_assign(cand, p0, pfg, n_threads: int = 1):
+    _ = n_threads
+    n, k_cand = cand.shape
+    cid = np.zeros(n, dtype=np.int64)
+    post = p0.copy()
+    for i in range(n):
+        bp = float(p0[i])
+        bc = 0
+        for s in range(k_cand):
+            c = int(cand[i, s])
+            if c > 0:
+                p = float(pfg[i, s])
+                if p > bp or (p == bp and c < bc):
+                    bp = p
+                    bc = c
+        cid[i] = bc
+        post[i] = bp
+    return cid, post
+
+
+def deterministic_sum_1d(arr) -> float:
+    s = 0.0
+    for v in np.asarray(arr, dtype=np.float64):
+        s += float(v)
+    return s
+
+
+
+
+def local_null_statistics(
+    x, y, w, Y, g, wg, m_idx, dm, nnm,
+    k1: int, v_ref: float, var_g_glob: float, ux: float, uy: float, do_gene: bool, n_threads: int = 1,
+):
+    _ = n_threads
+    M = len(m_idx)
+    k2 = nnm.shape[1] - 1
+    zsp = np.zeros(M, dtype=np.float64)
+    zgn = np.zeros(M, dtype=np.float64)
+    lmeso = np.full(M, _EPS, dtype=np.float64)
+    ymed = np.zeros(M, dtype=np.float64)
+    if k2 < 12:
+        if M > 0:
+            ymed[:] = Y[m_idx]
+        return zsp, zgn, lmeso, ymed
+    k_core = max(4, min(40, k2 // 4))
+    se_v = math.sqrt(2.0 / (0.3675 * max(k2 / max(float(k1), 1.0), 2.0)))
+    mad_c = 1.4826022185076024
+    for b in range(M):
+        mi = int(m_idx[b])
+        nb = nnm[b, 1:]
+        dx = x[nb] - x[mi]
+        dy = y[nb] - y[mi]
+        yn = Y[nb]
+        rk2 = max(float(dm[b, k2]), 1e-6)
+        lmeso[b] = max(float(np.sum(w[nb])) / (math.pi * rk2 * rk2), _EPS)
+        ys = np.sort(yn)
+        ymed[b] = float(ys[k2 // 2])
+        ds_sorted = np.sort(dm[b, 1:])
+        rs = max(float(ds_sorted[k2 // 2]), 1e-12)
+        dxn = dx / rs
+        dyn = dy / rs
+        mx = float(np.mean(dxn))
+        my = float(np.mean(dyn))
+        myn = float(np.mean(yn))
+        iso_w = max(0.0, min(1.0, 1.0 - (mx * mx + my * my)))
+        uxv = dxn - mx
+        uyv = dyn - my
+        ycv = yn - myn
+        sxx = float(np.sum(uxv * uxv)) + 1e-12
+        syy = float(np.sum(uyv * uyv)) + 1e-12
+        sxy = float(np.sum(uxv * uyv))
+        det = max(sxx * syy - sxy * sxy, 1e-12)
+        bx = (syy * float(np.sum(uxv * ycv)) - sxy * float(np.sum(uyv * ycv))) / det
+        by = (sxx * float(np.sum(uyv * ycv)) - sxy * float(np.sum(uxv * ycv))) / det
+        resid = ycv - bx * uxv - by * uyv
+        rmed = float(np.median(resid))
+        mad = float(np.median(np.abs(resid - rmed)))
+        v_loc = (mad_c * mad) ** 2
+        zsp[b] = ((v_loc / max(v_ref, _EPS)) - 1.0) / se_v * iso_w
+
+        if (not do_gene) or k2 < 64:
+            continue
+        gc = g[nb[:k_core]]
+        uc, cc = np.unique(gc, return_counts=True)
+        h_cc = float(np.sum(cc * (cc - 1.0) * wg[uc])) / (k_core * (k_core - 1.0))
+        dxr = dx[k_core:]
+        dyr = dy[k_core:]
+        px = dxr * ux + dyr * uy
+        pyv = -dxr * uy + dyr * ux
+        qr = np.where(px >= 0.0, 0, 1) + np.where(pyv >= 0.0, 0, 2)
+        gr = g[nb[k_core:]]
+        z_qs = []
+        for q in range(4):
+            gq = gr[qr == q]
+            nq = len(gq)
+            if nq < 15:
+                z_qs.append(0.0)
+                continue
+            uq, cq = np.unique(gq, return_counts=True)
+            h_qq = float(np.sum(cq * (cq - 1.0) * wg[uq])) / (nq * (nq - 1.0))
+            all_g = np.concatenate([gc, gq])
+            up, cp_cnt = np.unique(all_g, return_counts=True)
+            pp = cp_cnt / float(k_core + nq)
+            s_p2w = float(np.sum(pp * pp * wg[up]))
+            s_p2w2 = float(np.sum(pp * pp * wg[up] * wg[up]))
+            common, ic, iq = np.intersect1d(uc, uq, assume_unique=True, return_indices=True)
+            h_cq = float(np.sum(cc[ic] * cq[iq] * wg[common])) / (k_core * nq)
+            stat = h_cc + h_qq - 2.0 * h_cq
+            var_pool = max(s_p2w2 - s_p2w * s_p2w, 0.5 * var_g_glob, 1e-8)
+            se_q = math.sqrt(2.0 * var_pool) * (1.0 / k_core + 1.0 / nq)
+            z_qs.append(stat / max(se_q, 1e-8))
+        z_qs.sort()
+        zgn[b] = z_qs[1]
+    return zsp, zgn, lmeso, ymed
+
+
+def has_openmp() -> bool:
+    return False

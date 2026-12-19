@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel", "pybind11>=2.12"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "septum"
+version = "0.1.0"
+description = "Zero-tuning spatial transcript-to-cell segmentation for 2D and 3D subcellular spatial transcriptomics"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    { name = "Alexander Tarashansky", email = "alec@openevidence.com" },
+]
+keywords = [
+    "spatial-transcriptomics",
+    "cell-segmentation",
+    "xenium",
+    "cosmx",
+    "merfish",
+    "visium-hd",
+    "bioinformatics",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+io = [
+    "anndata>=0.10",
+    "pandas>=2.0",
+    "pyarrow>=14.0",
+    "shapely>=2.0",
+]
+cuda = [
+    "torch>=2.2",
+]
+dev = [
+    "pytest>=7.4",
+    "build>=1.0",
+    "twine>=5.0",
+]
+
+[project.scripts]
+septum = "septum.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/openevidence/septum"
+Repository = "https://github.com/openevidence/septum"
+Issues = "https://github.com/openevidence/septum/issues"
+Changelog = "https://github.com/openevidence/septum/blob/main/CHANGELOG.md"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

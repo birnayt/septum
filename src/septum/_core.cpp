@@ -1,0 +1,1811 @@
+// SEPTUM C++20 core kernels for sparse log-domain unbalanced Sinkhorn OT
+// spatial transcript-to-cell segmentation.
+//
+// Determinism contract: every parallel loop operates strictly over disjoint
+// output rows (`schedule(static)`). Every cross-row reduction executes either
+// sequentially in canonical row order or over canonicalized disjoint per-cell
+// slices, guaranteeing bit-identical results across thread counts (1t == Nt).
+//
+// Portability: every OpenMP include and pragma is guarded by `#ifdef _OPENMP`
+// so single-threaded builds (including Apple Clang without libomp) compile
+// cleanly with `-std=c++20 -Wall -Wextra -Werror`.
+
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace py = pybind11;
+
+namespace {
+
+constexpr double kEps = 1e-12;
+constexpr double kPi = 3.141592653589793238462643383279502884;
+constexpr double kHuge = 1e9;
+constexpr double kNegHuge = -1e9;
+
+using ArrF64 = py::array_t<double, py::array::c_style | py::array::forcecast>;
+using ArrI32 = py::array_t<int32_t, py::array::c_style | py::array::forcecast>;
+using ArrI64 = py::array_t<int64_t, py::array::c_style | py::array::forcecast>;
+using ArrBool = py::array_t<bool, py::array::c_style | py::array::forcecast>;
+using ArrF64Mut = py::array_t<double, py::array::c_style>;
+using ArrI32Mut = py::array_t<int32_t, py::array::c_style>;
+using ArrBoolMut = py::array_t<bool, py::array::c_style>;
+
+inline int clamp_threads(int n_threads) {
+    return n_threads < 1 ? 1 : n_threads;
+}
+
+inline double csr_lookup(
+    const int32_t* indptr,
+    const int32_t* indices,
+    const double* data,
+    int32_t row,
+    int32_t col
+) {
+    int32_t lo = indptr[row];
+    int32_t hi = indptr[row + 1] - 1;
+    while (lo <= hi) {
+        const int32_t mid = lo + ((hi - lo) >> 1);
+        const int32_t c = indices[mid];
+        if (c == col) return data[mid];
+        if (c < col) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return 0.0;
+}
+
+// Deterministic 3x3 symmetric eigendecomposition via cyclic Jacobi rotations.
+inline void sym_eigh_3x3(const double A_in[3][3], double evals[3], double V[3][3]) {
+    double A[3][3];
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            A[r][c] = A_in[r][c];
+            V[r][c] = (r == c) ? 1.0 : 0.0;
+        }
+    }
+    for (int sweep = 0; sweep < 30; ++sweep) {
+        int p = 0, q = 1;
+        double max_off = std::abs(A[0][1]);
+        if (std::abs(A[0][2]) > max_off) { max_off = std::abs(A[0][2]); p = 0; q = 2; }
+        if (std::abs(A[1][2]) > max_off) { max_off = std::abs(A[1][2]); p = 1; q = 2; }
+        if (max_off <= 1e-15 * (std::abs(A[0][0]) + std::abs(A[1][1]) + std::abs(A[2][2]) + 1e-30)) {
+            break;
+        }
+        const double app = A[p][p];
+        const double aqq = A[q][q];
+        const double apq = A[p][q];
+        const double tau = (aqq - app) / (2.0 * apq);
+        const double t = (tau >= 0.0)
+            ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+            : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+        const double c = 1.0 / std::sqrt(1.0 + t * t);
+        const double s = t * c;
+        A[p][p] = app - t * apq;
+        A[q][q] = aqq + t * apq;
+        A[p][q] = 0.0;
+        A[q][p] = 0.0;
+        for (int r = 0; r < 3; ++r) {
+            if (r != p && r != q) {
+                const double arp = A[r][p];
+                const double arq = A[r][q];
+                A[r][p] = c * arp - s * arq;
+                A[p][r] = A[r][p];
+                A[r][q] = s * arp + c * arq;
+                A[q][r] = A[r][q];
+            }
+            const double vrp = V[r][p];
+            const double vrq = V[r][q];
+            V[r][p] = c * vrp - s * vrq;
+            V[r][q] = s * vrp + c * vrq;
+        }
+    }
+    evals[0] = A[0][0];
+    evals[1] = A[1][1];
+    evals[2] = A[2][2];
+}
+
+// 1. Weighted k_d-NN 2D density and Gaussian-smoothed log-density.
+std::pair<py::array_t<double>, py::array_t<double>> compute_density_and_smooth(
+    const ArrF64& d2_arr,
+    const ArrI64& nn_arr,
+    const ArrF64& w_arr,
+    int k_d,
+    double h_kde,
+    int n_threads
+) {
+    const int64_t n = nn_arr.shape(0);
+    const int64_t kp1 = nn_arr.shape(1);
+    const double* d2 = d2_arr.data();
+    const int64_t* nn = nn_arr.data();
+    const double* w = w_arr.data();
+
+    py::array_t<double> lam_arr(n);
+    py::array_t<double> log_lam_s_arr(n);
+    std::vector<double> log_lam(static_cast<size_t>(n));
+    double* lam = lam_arr.mutable_data();
+    double* lls = log_lam_s_arr.mutable_data();
+
+    const double inv_2h2 = 0.5 / (h_kde * h_kde);
+    const double corr = (k_d > 1) ? (static_cast<double>(k_d - 1) / static_cast<double>(k_d)) : 1.0;
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            double wk = 0.0;
+            int cnt = 0;
+            double rk = 0.0;
+            const int64_t base = i * kp1;
+            for (int64_t m = 0; m < kp1; ++m) {
+                const int64_t j = nn[base + m];
+                if (j == i) continue;
+                wk += w[j];
+                ++cnt;
+                if (cnt == k_d) {
+                    rk = d2[base + m];
+                    break;
+                }
+            }
+            if (rk < 1e-6) rk = 1e-6;
+            const double val = std::max(wk * corr / (kPi * rk * rk), kEps);
+            lam[i] = val;
+            log_lam[static_cast<size_t>(i)] = std::log(val);
+        }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            double num = w[i] * log_lam[static_cast<size_t>(i)];
+            double den = w[i];
+            const int64_t base = i * kp1;
+            for (int64_t m = 0; m < kp1; ++m) {
+                const int64_t j = nn[base + m];
+                if (j == i) continue;
+                const double dd = d2[base + m];
+                const double kw = w[j] * std::exp(-dd * dd * inv_2h2);
+                num += kw * log_lam[static_cast<size_t>(j)];
+                den += kw;
+            }
+            lls[i] = num / std::max(den, kEps);
+        }
+    }
+    return {lam_arr, log_lam_s_arr};
+}
+
+// 2. Per-row numerator, weight sum, and squared-weight sum for k_d-NN homophily.
+std::tuple<double, double, double> pearson_homophily_sums(
+    const ArrI64& nn_arr,
+    const ArrI32& g_arr,
+    const ArrF64& w_arr,
+    const ArrF64& wg_arr,
+    int k_d,
+    int n_threads
+) {
+    const int64_t n = nn_arr.shape(0);
+    const int64_t kp1 = nn_arr.shape(1);
+    const int64_t* nn = nn_arr.data();
+    const int32_t* g = g_arr.data();
+    const double* w = w_arr.data();
+    const double* wg = wg_arr.data();
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    std::vector<double> rs(static_cast<size_t>(n));
+    std::vector<double> rw(static_cast<size_t>(n));
+    std::vector<double> rw2(static_cast<size_t>(n));
+    double s_tot = 0.0, w_tot = 0.0, w2_tot = 0.0;
+
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t gi = g[i];
+            const double wi = w[i];
+            const double wgi = wg[gi];
+            const int64_t base = i * kp1;
+            int cnt = 0;
+            double s = 0.0, ws = 0.0, w2s = 0.0;
+            for (int64_t m = 0; m < kp1; ++m) {
+                const int64_t j = nn[base + m];
+                if (j == i) continue;
+                const double ww = wi * w[j];
+                ws += ww;
+                w2s += ww * ww;
+                if (g[j] == gi) s += ww * wgi;
+                ++cnt;
+                if (cnt == k_d) break;
+            }
+            rs[static_cast<size_t>(i)] = s;
+            rw[static_cast<size_t>(i)] = ws;
+            rw2[static_cast<size_t>(i)] = w2s;
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            s_tot += rs[static_cast<size_t>(i)];
+            w_tot += rw[static_cast<size_t>(i)];
+            w2_tot += rw2[static_cast<size_t>(i)];
+        }
+    }
+    return {s_tot, w_tot, w2_tot};
+}
+
+// 3. Compare Pearson gene homophily for xy-neighbors close vs far in z.
+std::tuple<double, double, double, double, double, double> z_split_homophily_sums(
+    const ArrI64& nn_arr,
+    const ArrF64& z_arr,
+    const ArrI32& g_arr,
+    const ArrF64& w_arr,
+    const ArrF64& wg_arr,
+    int k_d,
+    double dz_med,
+    int n_threads
+) {
+    const int64_t n = nn_arr.shape(0);
+    const int64_t kp1 = nn_arr.shape(1);
+    const int64_t* nn = nn_arr.data();
+    const double* z = z_arr.data();
+    const int32_t* g = g_arr.data();
+    const double* w = w_arr.data();
+    const double* wg = wg_arr.data();
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    std::vector<double> buf(static_cast<size_t>(n) * 6);
+    double out[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t gi = g[i];
+            const double wi = w[i];
+            const double zi = z[i];
+            const double wgi = wg[gi];
+            const int64_t base = i * kp1;
+            int cnt = 0;
+            double a1 = 0.0, b1 = 0.0, c1 = 0.0, a2 = 0.0, b2 = 0.0, c2 = 0.0;
+            for (int64_t m = 0; m < kp1; ++m) {
+                const int64_t j = nn[base + m];
+                if (j == i) continue;
+                const double ww = wi * w[j];
+                const double hit = (g[j] == gi) ? wgi : 0.0;
+                if (std::abs(zi - z[j]) <= dz_med) {
+                    a1 += ww * hit; b1 += ww; c1 += ww * ww;
+                } else {
+                    a2 += ww * hit; b2 += ww; c2 += ww * ww;
+                }
+                ++cnt;
+                if (cnt == k_d) break;
+            }
+            double* row = &buf[static_cast<size_t>(i) * 6];
+            row[0] = a1; row[1] = b1; row[2] = c1;
+            row[3] = a2; row[4] = b2; row[5] = c2;
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            const double* row = &buf[static_cast<size_t>(i) * 6];
+            for (int t = 0; t < 6; ++t) out[t] += row[t];
+        }
+    }
+    return {out[0], out[1], out[2], out[3], out[4], out[5]};
+}
+
+// 4. Identify local maxima and prior neighborhood coverage in k-NN graph.
+std::pair<py::array_t<bool>, py::array_t<bool>> find_local_maxima_and_prior_cover(
+    const ArrI64& nn_arr,
+    const ArrF64& score_arr,
+    const ArrI32& prior_arr,
+    int n_threads
+) {
+    const int64_t n = nn_arr.shape(0);
+    const int64_t kp1 = nn_arr.shape(1);
+    const int64_t* nn = nn_arr.data();
+    const double* score = score_arr.data();
+    const int32_t* prior = prior_arr.data();
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    py::array_t<bool> is_max_arr(n);
+    py::array_t<bool> has_pr_arr(n);
+    bool* is_max = is_max_arr.mutable_data();
+    bool* has_pr = has_pr_arr.mutable_data();
+
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            const double si = score[i];
+            bool hp = (prior[i] > 0);
+            bool ok = true;
+            const int64_t base = i * kp1;
+            for (int64_t m = 0; m < kp1; ++m) {
+                const int64_t j = nn[base + m];
+                if (j == i) continue;
+                if (prior[j] > 0) hp = true;
+                const double sj = score[j];
+                if (sj > si || (sj == si && j < i)) ok = false;
+            }
+            is_max[i] = ok;
+            has_pr[i] = hp;
+        }
+    }
+    return {is_max_arr, has_pr_arr};
+}
+
+// 5. Assemble k_cand distinct candidate cells (1-indexed) and surface distances.
+std::tuple<py::array_t<int32_t>, py::array_t<double>, py::array_t<bool>> build_initial_candidates(
+    const ArrF64& anc_d_arr,
+    const ArrI32& anc_c_arr,
+    const ArrF64& cen_d_arr,
+    const ArrI32& cen_c_arr,
+    const ArrI32& prior_arr,
+    int k_cand,
+    bool has_anc,
+    int n_threads
+) {
+    const int64_t n = cen_c_arr.shape(0);
+    const int64_t k_anc = has_anc ? anc_c_arr.shape(1) : 0;
+    const int64_t k_cen = cen_c_arr.shape(1);
+    const double* anc_d = anc_d_arr.data();
+    const int32_t* anc_c = anc_c_arr.data();
+    const double* cen_d = cen_d_arr.data();
+    const int32_t* cen_c = cen_c_arr.data();
+    const int32_t* prior = prior_arr.data();
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    py::array_t<int32_t> cand_arr({n, static_cast<int64_t>(k_cand)});
+    py::array_t<double> ds_arr({n, static_cast<int64_t>(k_cand)});
+    py::array_t<bool> hs_arr({n, static_cast<int64_t>(k_cand)});
+    int32_t* cand = cand_arr.mutable_data();
+    double* ds = ds_arr.mutable_data();
+    bool* hs = hs_arr.mutable_data();
+
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t ob = i * k_cand;
+            for (int s = 0; s < k_cand; ++s) {
+                cand[ob + s] = 0;
+                ds[ob + s] = kHuge;
+                hs[ob + s] = false;
+            }
+            int cnt = 0;
+            const int32_t pi = prior[i];
+            if (pi > 0 && k_cand > 0) {
+                cand[ob] = pi;
+                ds[ob] = 0.0;
+                hs[ob] = true;
+                cnt = 1;
+            }
+            if (has_anc) {
+                const int64_t ab = i * k_anc;
+                for (int64_t m = 0; m < k_anc; ++m) {
+                    const int32_t c = anc_c[ab + m];
+                    if (c <= 0) continue;
+                    const double dc = anc_d[ab + m];
+                    int found = -1;
+                    for (int s = 0; s < cnt; ++s) {
+                        if (cand[ob + s] == c) { found = s; break; }
+                    }
+                    if (found >= 0) {
+                        if (dc < ds[ob + found]) {
+                            ds[ob + found] = dc;
+                            hs[ob + found] = true;
+                        }
+                    } else if (cnt < k_cand) {
+                        cand[ob + cnt] = c;
+                        ds[ob + cnt] = dc;
+                        hs[ob + cnt] = true;
+                        ++cnt;
+                    }
+                }
+            }
+            const int64_t cb = i * k_cen;
+            for (int64_t m = 0; m < k_cen && cnt < k_cand; ++m) {
+                const int32_t c = cen_c[cb + m];
+                if (c <= 0) continue;
+                bool found = false;
+                for (int s = 0; s < cnt; ++s) {
+                    if (cand[ob + s] == c) { found = true; break; }
+                }
+                if (!found) {
+                    cand[ob + cnt] = c;
+                    ds[ob + cnt] = cen_d[cb + m];
+                    hs[ob + cnt] = false;
+                    ++cnt;
+                }
+            }
+        }
+    }
+    return {cand_arr, ds_arr, hs_arr};
+}
+
+// 6. Deterministic peak neighborhood seeding.
+py::array_t<int32_t> seed_peak_owners(
+    const ArrI64& pk_seeds_arr,
+    const ArrI64& nn_arr,
+    const ArrI32& prior_arr,
+    int n_pr,
+    int k_d,
+    double kappa_prior
+) {
+    const int64_t n = nn_arr.shape(0);
+    const int64_t kp1 = nn_arr.shape(1);
+    const int64_t n_pk = pk_seeds_arr.shape(0);
+    const int64_t* pk = pk_seeds_arr.data();
+    const int64_t* nn = nn_arr.data();
+    const int32_t* prior = prior_arr.data();
+
+    py::array_t<int32_t> owner_arr(n);
+    int32_t* owner = owner_arr.mutable_data();
+    std::memset(owner, 0, static_cast<size_t>(n) * sizeof(int32_t));
+    const int64_t lim = std::min<int64_t>(k_d + 1, kp1);
+    const bool allow_pr = (kappa_prior < 0.5);
+
+    {
+        py::gil_scoped_release release;
+        for (int64_t p_i = 0; p_i < n_pk; ++p_i) {
+            const int64_t tx_p = pk[p_i];
+            const int32_t cid_p = static_cast<int32_t>(n_pr + p_i + 1);
+            const int64_t base = tx_p * kp1;
+            for (int64_t m = 0; m < lim; ++m) {
+                const int64_t j = nn[base + m];
+                if (owner[j] == 0 && (prior[j] == 0 || allow_pr)) {
+                    owner[j] = cid_p;
+                }
+            }
+        }
+    }
+    return owner_arr;
+}
+
+// 7. Refresh candidate slots along k-NN graph with geodesic d_surf propagation.
+std::tuple<py::array_t<int32_t>, py::array_t<double>, py::array_t<bool>, py::array_t<double>>
+refresh_candidates_from_knn(
+    const ArrI64& nn_arr,
+    const ArrF64& d_nn_arr,
+    const ArrI32& cand_arr,
+    const ArrF64& ds_arr,
+    const ArrBool& hs_arr,
+    const ArrF64& pfg_arr,
+    const ArrI32& prior_arr,
+    const ArrBool& active_arr,
+    int n_threads
+) {
+    const int64_t n = cand_arr.shape(0);
+    const int64_t k_cand = cand_arr.shape(1);
+    const int64_t kp1 = nn_arr.shape(1);
+    const int64_t* nn = nn_arr.data();
+    const double* d_nn = d_nn_arr.data();
+    const int32_t* cand = cand_arr.data();
+    const double* ds = ds_arr.data();
+    const bool* hs = hs_arr.data();
+    const double* pfg = pfg_arr.data();
+    const int32_t* prior = prior_arr.data();
+    const bool* active = active_arr.data();
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    py::array_t<int32_t> ncand_arr({n, k_cand});
+    py::array_t<double> nds_arr({n, k_cand});
+    py::array_t<bool> nhs_arr({n, k_cand});
+    py::array_t<double> npfg_arr({n, k_cand});
+    int32_t* ncand = ncand_arr.mutable_data();
+    double* nds = nds_arr.mutable_data();
+    bool* nhs = nhs_arr.mutable_data();
+    double* npfg = npfg_arr.mutable_data();
+
+    std::vector<int32_t> dom_c(static_cast<size_t>(n), 0);
+    std::vector<double> dom_p(static_cast<size_t>(n), 0.0);
+    std::vector<double> dom_ds(static_cast<size_t>(n), kHuge);
+    std::vector<uint8_t> dom_hs(static_cast<size_t>(n), 0);
+    const int64_t lim = std::min<int64_t>(13, kp1);
+
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t base = i * k_cand;
+            double bp = 0.0;
+            int32_t bc = 0;
+            double bds = kHuge;
+            uint8_t bhs = 0;
+            for (int64_t s = 0; s < k_cand; ++s) {
+                const int32_t c = cand[base + s];
+                if (c > 0 && active[c - 1] && pfg[base + s] > bp) {
+                    bp = pfg[base + s];
+                    bc = c;
+                    bds = ds[base + s];
+                    bhs = hs[base + s] ? 1 : 0;
+                }
+            }
+            dom_c[static_cast<size_t>(i)] = bc;
+            dom_p[static_cast<size_t>(i)] = bp;
+            dom_ds[static_cast<size_t>(i)] = bds;
+            dom_hs[static_cast<size_t>(i)] = bhs;
+        }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t base = i * k_cand;
+            const int32_t pi = prior[i];
+            double slot_p[32];
+            for (int64_t s = 0; s < k_cand; ++s) {
+                const int32_t c = cand[base + s];
+                if (c > 0 && active[c - 1]) {
+                    ncand[base + s] = c;
+                    nds[base + s] = ds[base + s];
+                    nhs[base + s] = hs[base + s];
+                    npfg[base + s] = pfg[base + s];
+                    if (s < 32) slot_p[s] = pfg[base + s];
+                } else {
+                    ncand[base + s] = 0;
+                    nds[base + s] = kHuge;
+                    nhs[base + s] = false;
+                    npfg[base + s] = 0.0;
+                    if (s < 32) slot_p[s] = -1.0;
+                }
+            }
+            const int64_t nb = i * kp1;
+            const int64_t kc_cap = std::min<int64_t>(k_cand, 32);
+            for (int64_t m = 0; m < lim; ++m) {
+                const int64_t j = nn[nb + m];
+                if (j == i) continue;
+                const int32_t cj = dom_c[static_cast<size_t>(j)];
+                if (cj <= 0 || dom_p[static_cast<size_t>(j)] < 0.25) continue;
+                bool present = false;
+                for (int64_t s = 0; s < k_cand; ++s) {
+                    if (ncand[base + s] == cj) { present = true; break; }
+                }
+                if (present) continue;
+                int64_t worst_s = -1;
+                double worst_p = 0.05;
+                for (int64_t s = 0; s < kc_cap; ++s) {
+                    const int32_t cs = ncand[base + s];
+                    if (cs == pi && pi > 0 && active[pi - 1]) continue;
+                    if (slot_p[s] < worst_p) {
+                        worst_p = slot_p[s];
+                        worst_s = s;
+                    }
+                }
+                if (worst_s >= 0) {
+                    ncand[base + worst_s] = cj;
+                    if (dom_hs[static_cast<size_t>(j)] && dom_ds[static_cast<size_t>(j)] < 1e8) {
+                        nds[base + worst_s] = dom_ds[static_cast<size_t>(j)] + d_nn[nb + m];
+                        nhs[base + worst_s] = true;
+                    } else {
+                        nds[base + worst_s] = kHuge;
+                        nhs[base + worst_s] = false;
+                    }
+                    npfg[base + worst_s] = 0.0;
+                    slot_p[worst_s] = dom_p[static_cast<size_t>(j)] * 0.2;
+                }
+            }
+        }
+    }
+    return {ncand_arr, nds_arr, nhs_arr, npfg_arr};
+}
+
+// 8. Leave-one-out isotropic Gaussian KDE of cell and background posteriors.
+std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>> compute_kde_support(
+    const ArrI64& nn_arr,
+    const ArrF64& d_nn_arr,
+    const ArrF64& w_arr,
+    const ArrI32& cand_arr,
+    const ArrF64& p0_arr,
+    const ArrF64& pfg_arr,
+    double h_kde,
+    int n_threads
+) {
+    const int64_t n = cand_arr.shape(0);
+    const int64_t k_cand = cand_arr.shape(1);
+    const int64_t kp1 = nn_arr.shape(1);
+    const int64_t* nn = nn_arr.data();
+    const double* d_nn = d_nn_arr.data();
+    const double* w = w_arr.data();
+    const int32_t* cand = cand_arr.data();
+    const double* p0 = p0_arr.data();
+    const double* pfg = pfg_arr.data();
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    const double inv_2h2 = 0.5 / (h_kde * h_kde);
+    py::array_t<double> kde0_arr(n);
+    py::array_t<double> kdefg_arr({n, k_cand});
+    py::array_t<double> kdez_arr(n);
+    double* kde0 = kde0_arr.mutable_data();
+    double* kdefg = kdefg_arr.mutable_data();
+    double* kdez = kdez_arr.mutable_data();
+
+    const int k_top = static_cast<int>(std::min<int64_t>(3, k_cand));
+    std::vector<int32_t> top_c(static_cast<size_t>(n) * 3, 0);
+    std::vector<double> top_p(static_cast<size_t>(n) * 3, 0.0);
+
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t cb = i * k_cand;
+            const size_t tb = static_cast<size_t>(i) * 3;
+            for (int t = 0; t < k_top; ++t) {
+                double bp = -1.0;
+                int32_t bc = 0;
+                for (int64_t s = 0; s < k_cand; ++s) {
+                    const int32_t cs = cand[cb + s];
+                    if (cs <= 0) continue;
+                    bool used = false;
+                    for (int u = 0; u < t; ++u) {
+                        if (top_c[tb + u] == cs) { used = true; break; }
+                    }
+                    if (!used && pfg[cb + s] > bp) {
+                        bp = pfg[cb + s];
+                        bc = cs;
+                    }
+                }
+                if (bp > 0.0) {
+                    top_c[tb + t] = bc;
+                    top_p[tb + t] = bp;
+                }
+            }
+        }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t cb = i * k_cand;
+            const int64_t nb = i * kp1;
+            for (int64_t s = 0; s < k_cand; ++s) kdefg[cb + s] = 0.0;
+            double zsum = 0.0;
+            double k0 = 0.0;
+            for (int64_t m = 0; m < kp1; ++m) {
+                const int64_t j = nn[nb + m];
+                if (j == i) continue;
+                const double dd = d_nn[nb + m];
+                const double kw = w[j] * std::exp(-dd * dd * inv_2h2);
+                zsum += kw;
+                k0 += kw * p0[j];
+                const size_t tb = static_cast<size_t>(j) * 3;
+                for (int t = 0; t < k_top; ++t) {
+                    const int32_t cj = top_c[tb + t];
+                    if (cj <= 0) break;
+                    const double pj = top_p[tb + t];
+                    if (pj <= 1e-4) break;
+                    for (int64_t s = 0; s < k_cand; ++s) {
+                        if (cand[cb + s] == cj) {
+                            kdefg[cb + s] += kw * pj;
+                            break;
+                        }
+                    }
+                }
+            }
+            kde0[i] = k0;
+            kdez[i] = zsum;
+        }
+    }
+    return {kde0_arr, kdefg_arr, kdez_arr};
+}
+
+// 9. Compute exact log-affinity matrix (L0[N], Lfg[N, K_cand]) in nats.
+std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
+    const ArrF64& coords_arr,
+    const ArrI32& g_arr,
+    const ArrF64& w_arr,
+    const ArrI32& prior_arr,
+    const ArrF64& lam_arr,
+    const ArrI32& cand_arr,
+    const ArrF64& ds_arr,
+    const ArrF64& pprev_arr,
+    const ArrF64& kde0_arr,
+    const ArrF64& kdefg_arr,
+    const ArrF64& kdez_arr,
+    bool use_kde,
+    const ArrBool& active_arr,
+    const ArrF64& mu_arr,
+    const ArrF64& prec_arr,
+    const ArrF64& logdet_arr,
+    double logdet_ref,
+    const ArrI32& indptr_arr,
+    const ArrI32& indices_arr,
+    const ArrF64& data_arr,
+    const ArrF64& cell_mn_arr,
+    const ArrF64& cell_mc_arr,
+    const ArrF64& cell_zn_arr,
+    const ArrF64& cell_zc_arr,
+    const ArrF64& qtype_arr,
+    const ArrF64& phitype_arr,
+    const ArrF64& mnuc_g_arr,
+    const ArrF64& mcyto_g_arr,
+    const ArrF64& pbg_arr,
+    double alpha_within,
+    bool use_gene,
+    double sigma_surf,
+    double kappa_prior,
+    double b_prior_bonus,
+    double log_lam_med,
+    const ArrF64& lam_bg_arr,
+    double r_dens,
+    const ArrF64& bf_gate_arr,
+    double beta_kde,
+    int n_threads
+) {
+    const int64_t n = cand_arr.shape(0);
+    const int64_t k_cand = cand_arr.shape(1);
+    const int64_t dim = coords_arr.shape(1);
+    const int64_t k_types = phitype_arr.shape(0);
+    const int64_t n_genes = phitype_arr.shape(1);
+
+    const double* coords = coords_arr.data();
+    const int32_t* g = g_arr.data();
+    const double* w = w_arr.data();
+    const int32_t* prior = prior_arr.data();
+    const double* lam = lam_arr.data();
+    const int32_t* cand = cand_arr.data();
+    const double* ds = ds_arr.data();
+    const double* pprev = pprev_arr.data();
+    const double* kde0 = kde0_arr.data();
+    const double* kdefg = kdefg_arr.data();
+    const double* kdez = kdez_arr.data();
+    const bool* active = active_arr.data();
+    const double* mu = mu_arr.data();
+    const double* prec = prec_arr.data();
+    const double* logdet = logdet_arr.data();
+    const int32_t* indptr = indptr_arr.data();
+    const int32_t* indices = indices_arr.data();
+    const double* data = data_arr.data();
+    const double* cell_mn = cell_mn_arr.data();
+    const double* cell_mc = cell_mc_arr.data();
+    const double* cell_zn = cell_zn_arr.data();
+    const double* cell_zc = cell_zc_arr.data();
+    const double* qtype = qtype_arr.data();
+    const double* phitype = phitype_arr.data();
+    const double* mnuc_g = mnuc_g_arr.data();
+    const double* mcyto_g = mcyto_g_arr.data();
+    const double* pbg = pbg_arr.data();
+
+    py::array_t<double> L0_arr(n);
+    py::array_t<double> Lfg_arr({n, k_cand});
+    double* L0 = L0_arr.mutable_data();
+    double* Lfg = Lfg_arr.mutable_data();
+
+    const double inv_2sig2 = 0.5 / std::max(sigma_surf * sigma_surf, 1e-8);
+    const double* lam_bg_vec = lam_bg_arr.data();
+    const double* bf_gate_vec = bf_gate_arr.data();
+    const double w_surf = kappa_prior;
+    const int64_t dd = dim * dim;
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t gi = g[i];
+            const double wi = w[i];
+            const int32_t pi = prior[i];
+            const bool is_nuc = (pi > 0);
+            const double log_pbg = std::log(std::max(pbg[gi], kEps));
+            const double log_lam_hat = log_lam_med + r_dens * (std::log(std::max(lam[i], kEps)) - log_lam_med);
+            const double base_fg = (log_lam_hat - std::log(std::max(lam_bg_vec[i], kEps))) + bf_gate_vec[i];
+
+            const double kz = use_kde ? std::max(kdez[i], kEps) : 1.0;
+            const double q0 = use_kde ? (kde0[i] / kz) : 0.0;
+            L0[i] = 0.0;
+
+            const double xi0 = coords[i * dim + 0];
+            const double xi1 = coords[i * dim + 1];
+            const double xi2 = (dim == 3) ? coords[i * dim + 2] : 0.0;
+            const double m_ng = mnuc_g[gi];
+            const double m_cg = mcyto_g[gi];
+            const double m_comp_g = is_nuc ? m_ng : m_cg;
+
+            const int64_t cb = i * k_cand;
+            for (int64_t s = 0; s < k_cand; ++s) {
+                const int32_t c = cand[cb + s];
+                if (c <= 0) { Lfg[cb + s] = kNegHuge; continue; }
+                const int32_t ci = c - 1;
+                if (!active[ci]) { Lfg[cb + s] = kNegHuge; continue; }
+
+                const double* muc = &mu[static_cast<int64_t>(ci) * dim];
+                const double* prc = &prec[static_cast<int64_t>(ci) * dd];
+                const double dx0 = xi0 - muc[0];
+                const double dx1 = xi1 - muc[1];
+                double d2_mah;
+                if (dim == 2) {
+                    d2_mah = dx0 * (prc[0] * dx0 + prc[1] * dx1)
+                           + dx1 * (prc[2] * dx0 + prc[3] * dx1);
+                } else {
+                    const double dx2 = xi2 - muc[2];
+                    d2_mah = dx0 * (prc[0] * dx0 + prc[1] * dx1 + prc[2] * dx2)
+                           + dx1 * (prc[3] * dx0 + prc[4] * dx1 + prc[5] * dx2)
+                           + dx2 * (prc[6] * dx0 + prc[7] * dx1 + prc[8] * dx2);
+                }
+                const double term_mah = -0.5 * d2_mah - 0.25 * (logdet[ci] - logdet_ref);
+                double term_spatial = term_mah;
+                if (w_surf > 1e-6 && ds[cb + s] < 1e8) {
+                    const double dsv = ds[cb + s];
+                    const double term_surf = -dsv * dsv * inv_2sig2;
+                    term_spatial = w_surf * term_surf + (1.0 - w_surf) * term_mah;
+                }
+
+                const double term_kde = use_kde ? (beta_kde * ((kdefg[cb + s] / kz) - q0)) : 0.0;
+
+                double term_gene = 0.0;
+                if (use_gene) {
+                    const double* qc = &qtype[static_cast<int64_t>(ci) * k_types];
+                    double mu_cg = 0.0;
+                    for (int64_t k = 0; k < k_types; ++k) {
+                        mu_cg += qc[k] * phitype[k * n_genes + gi];
+                    }
+                    const double n_cg = csr_lookup(indptr, indices, data, ci, gi);
+                    const double loo = wi * pprev[cb + s];
+                    const double n_cg_loo = std::max(0.0, n_cg - loo);
+                    const double mn_c = std::max(0.0, cell_mn[ci] - (is_nuc ? loo : 0.0));
+                    const double mc_c = std::max(0.0, cell_mc[ci] - (is_nuc ? 0.0 : loo));
+                    const double denom_cg = mn_c * m_ng + mc_c * m_cg + alpha_within;
+                    const double theta_cg = (n_cg_loo + alpha_within * mu_cg) / std::max(denom_cg, kEps);
+                    const double z_norm = is_nuc ? cell_zn[ci] : cell_zc[ci];
+                    const double p_cg = (theta_cg * m_comp_g) / std::max(z_norm, kEps);
+                    term_gene = wi * (std::log(std::max(p_cg, kEps)) - log_pbg);
+                }
+
+                const double term_prior = (pi == c) ? b_prior_bonus : 0.0;
+                Lfg[cb + s] = base_fg + term_spatial + term_kde + term_gene + term_prior;
+            }
+        }
+    }
+    return {L0_arr, Lfg_arr};
+}
+
+// 10. Exact log-domain unbalanced Sinkhorn row normalization + deterministic upper-KL column dual.
+std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>, int>
+solve_unbalanced_sinkhorn(
+    const ArrF64& L0_arr,
+    const ArrF64& Lfg_arr,
+    const ArrI32& cand_arr,
+    const ArrF64& w_arr,
+    const ArrF64& bcap_arr,
+    const ArrBool& active_arr,
+    double gamma,
+    const ArrF64& vinit_arr,
+    bool has_vinit,
+    int max_iter,
+    double tol,
+    int n_threads
+) {
+    const int64_t n = cand_arr.shape(0);
+    const int64_t k_cand = cand_arr.shape(1);
+    const int64_t n_cells = bcap_arr.shape(0);
+    const double* L0 = L0_arr.data();
+    const double* Lfg = Lfg_arr.data();
+    const int32_t* cand = cand_arr.data();
+    const double* w = w_arr.data();
+    const double* bcap = bcap_arr.data();
+    const bool* active = active_arr.data();
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    py::array_t<double> P0_arr(n);
+    py::array_t<double> Pfg_arr({n, k_cand});
+    py::array_t<double> v_arr(n_cells);
+    double* P0 = P0_arr.mutable_data();
+    double* Pfg = Pfg_arr.mutable_data();
+    double* v = v_arr.mutable_data();
+
+    std::vector<double> log_b(static_cast<size_t>(n_cells));
+    std::vector<double> mass(static_cast<size_t>(n_cells));
+    if (has_vinit) {
+        std::memcpy(v, vinit_arr.data(), static_cast<size_t>(n_cells) * sizeof(double));
+    } else {
+        std::fill(v, v + n_cells, 0.0);
+    }
+    for (int64_t ci = 0; ci < n_cells; ++ci) {
+        if (!active[ci]) v[ci] = kNegHuge;
+        log_b[static_cast<size_t>(ci)] = std::log(std::max(bcap[ci], 1.0));
+    }
+
+    auto row_update = [&]() {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t cb = i * k_cand;
+            double mx = L0[i];
+            for (int64_t s = 0; s < k_cand; ++s) {
+                const int32_t c = cand[cb + s];
+                if (c > 0) {
+                    const double val = Lfg[cb + s] + v[c - 1];
+                    if (val > mx) mx = val;
+                }
+            }
+            const double e0 = std::exp(L0[i] - mx);
+            double ssum = e0;
+            for (int64_t s = 0; s < k_cand; ++s) {
+                const int32_t c = cand[cb + s];
+                if (c > 0) {
+                    const double val = Lfg[cb + s] + v[c - 1] - mx;
+                    if (val > -60.0) {
+                        const double e = std::exp(val);
+                        Pfg[cb + s] = e;
+                        ssum += e;
+                    } else {
+                        Pfg[cb + s] = 0.0;
+                    }
+                } else {
+                    Pfg[cb + s] = 0.0;
+                }
+            }
+            const double inv_s = 1.0 / std::max(ssum, 1e-300);
+            P0[i] = e0 * inv_s;
+            for (int64_t s = 0; s < k_cand; ++s) {
+                if (Pfg[cb + s] > 0.0) Pfg[cb + s] *= inv_s;
+            }
+        }
+    };
+
+    int n_it = 0;
+    {
+        py::gil_scoped_release release;
+        for (int it = 0; it < max_iter; ++it) {
+            n_it = it + 1;
+            row_update();
+            if (gamma <= 1e-6 || n_cells == 0) break;
+            std::fill(mass.begin(), mass.end(), 0.0);
+            // Strictly sequential canonical-order reduction for exact 1t == Nt.
+            for (int64_t i = 0; i < n; ++i) {
+                const double wi = w[i];
+                const int64_t cb = i * k_cand;
+                for (int64_t s = 0; s < k_cand; ++s) {
+                    const int32_t c = cand[cb + s];
+                    if (c > 0) {
+                        const double p = Pfg[cb + s];
+                        if (p > 0.0) mass[static_cast<size_t>(c - 1)] += wi * p;
+                    }
+                }
+            }
+            double diff = 0.0;
+            for (int64_t ci = 0; ci < n_cells; ++ci) {
+                if (!active[ci]) { v[ci] = kNegHuge; continue; }
+                const double lm = std::log(std::max(mass[static_cast<size_t>(ci)], 1e-30));
+                double vn = gamma * (v[ci] + log_b[static_cast<size_t>(ci)] - lm);
+                if (vn > 0.0) vn = 0.0;
+                const double dv = std::abs(vn - v[ci]);
+                if (dv > diff) diff = dv;
+                v[ci] = vn;
+            }
+            if (diff < tol) {
+                row_update();
+                break;
+            }
+        }
+    }
+    return {P0_arr, Pfg_arr, v_arr, n_it};
+}
+
+// 11. Deterministic sequential column mass reduction.
+py::array_t<double> sinkhorn_col_mass(
+    const ArrI32& cand_arr,
+    const ArrF64& pfg_arr,
+    const ArrF64& w_arr,
+    int64_t n_cells
+) {
+    const int64_t n = cand_arr.shape(0);
+    const int64_t k_cand = cand_arr.shape(1);
+    const int32_t* cand = cand_arr.data();
+    const double* pfg = pfg_arr.data();
+    const double* w = w_arr.data();
+    py::array_t<double> mass_arr(n_cells);
+    double* mass = mass_arr.mutable_data();
+    std::fill(mass, mass + n_cells, 0.0);
+    {
+        py::gil_scoped_release release;
+        for (int64_t i = 0; i < n; ++i) {
+            const double wi = w[i];
+            const int64_t cb = i * k_cand;
+            for (int64_t s = 0; s < k_cand; ++s) {
+                const int32_t c = cand[cb + s];
+                if (c > 0 && pfg[cb + s] > 0.0) {
+                    mass[c - 1] += wi * pfg[cb + s];
+                }
+            }
+        }
+    }
+    return mass_arr;
+}
+
+// 12. Deterministic weighted moments and inverse-Wishart anisotropic Gaussians.
+std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>, py::array_t<double>, py::array_t<double>>
+accumulate_moments_and_gaussians(
+    const ArrF64& coords_arr,
+    const ArrF64& w_arr,
+    const ArrI32& prior_arr,
+    const ArrI32& cand_arr,
+    const ArrF64& pfg_arr,
+    const ArrF64& mu_init_arr,
+    double sigma_iso,
+    double kappa_prior,
+    ArrBoolMut& active_arr,
+    bool do_prune,
+    int64_t n_pr,
+    double min_cell_mass,
+    int n_threads
+) {
+    const int64_t n = cand_arr.shape(0);
+    const int64_t k_cand = cand_arr.shape(1);
+    const int64_t dim = coords_arr.shape(1);
+    const int64_t n_cells = mu_init_arr.shape(0);
+    const double* coords = coords_arr.data();
+    const double* w = w_arr.data();
+    const int32_t* prior = prior_arr.data();
+    const int32_t* cand = cand_arr.data();
+    const double* pfg = pfg_arr.data();
+    const double* mu_init = mu_init_arr.data();
+    bool* active = active_arr.mutable_data();
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    py::array_t<double> mn_arr(n_cells);
+    py::array_t<double> mc_arr(n_cells);
+    py::array_t<double> mu_arr({n_cells, dim});
+    py::array_t<double> prec_arr({n_cells, dim, dim});
+    py::array_t<double> logdet_arr(n_cells);
+    double* mn = mn_arr.mutable_data();
+    double* mc = mc_arr.mutable_data();
+    double* mu = mu_arr.mutable_data();
+    double* prec = prec_arr.mutable_data();
+    double* logdet = logdet_arr.mutable_data();
+    std::fill(mn, mn + n_cells, 0.0);
+    std::fill(mc, mc + n_cells, 0.0);
+
+    std::vector<double> sx(static_cast<size_t>(n_cells * dim), 0.0);
+    std::vector<double> sxx(static_cast<size_t>(n_cells * dim * dim), 0.0);
+    const int64_t dd = dim * dim;
+
+    const double nu0 = static_cast<double>(dim + 4);
+    const double var0 = std::max(sigma_iso * sigma_iso, 1e-4);
+    const double w_init = nu0 * kappa_prior;
+    const double ev_lo = 0.04 * var0;
+    const double ev_hi = 16.0 * var0;
+    const double min_mass_pr = (1.0 - kappa_prior) * min_cell_mass + kappa_prior * 1.0;
+
+    {
+        py::gil_scoped_release release;
+        // Canonical sequential reduction for exact 1t == Nt.
+        for (int64_t i = 0; i < n; ++i) {
+            const double wi = w[i];
+            const bool is_nuc = (prior[i] > 0);
+            const double x0 = coords[i * dim + 0];
+            const double x1 = coords[i * dim + 1];
+            const double x2 = (dim == 3) ? coords[i * dim + 2] : 0.0;
+            const int64_t cb = i * k_cand;
+            for (int64_t s = 0; s < k_cand; ++s) {
+                const int32_t c = cand[cb + s];
+                if (c <= 0) continue;
+                const double p = pfg[cb + s];
+                if (p <= 1e-8) continue;
+                const double wp = wi * p;
+                const int64_t ci = c - 1;
+                if (is_nuc) mn[ci] += wp; else mc[ci] += wp;
+                double* sxi = &sx[static_cast<size_t>(ci * dim)];
+                double* sxxi = &sxx[static_cast<size_t>(ci * dd)];
+                sxi[0] += wp * x0;
+                sxi[1] += wp * x1;
+                sxxi[0] += wp * x0 * x0;
+                sxxi[1] += wp * x0 * x1;
+                sxxi[dim + 1] += wp * x1 * x1;
+                if (dim == 3) {
+                    sxi[2] += wp * x2;
+                    sxxi[2] += wp * x0 * x2;
+                    sxxi[5] += wp * x1 * x2;
+                    sxxi[8] += wp * x2 * x2;
+                }
+            }
+        }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t ci = 0; ci < n_cells; ++ci) {
+            const double mass = mn[ci] + mc[ci];
+            if (do_prune) {
+                const double floor_m = (ci < n_pr) ? min_mass_pr : min_cell_mass;
+                if (mass < floor_m) active[ci] = false;
+            }
+            const double* mi = &mu_init[ci * dim];
+            double* mo = &mu[ci * dim];
+            double* po = &prec[ci * dd];
+            if (!active[ci] || mass <= 1e-6) {
+                for (int64_t d = 0; d < dim; ++d) mo[d] = mi[d];
+                for (int64_t t = 0; t < dd; ++t) po[t] = 0.0;
+                for (int64_t d = 0; d < dim; ++d) po[d * dim + d] = 1.0 / var0;
+                logdet[ci] = static_cast<double>(dim) * std::log(var0);
+                continue;
+            }
+            const double* sxi = &sx[static_cast<size_t>(ci * dim)];
+            const double* sxxi = &sxx[static_cast<size_t>(ci * dd)];
+            for (int64_t d = 0; d < dim; ++d) {
+                mo[d] = (sxi[d] + w_init * mi[d]) / (mass + w_init);
+            }
+            const double inv_m = 1.0 / mass;
+            const double inv_tot = 1.0 / (mass + nu0);
+            if (dim == 2) {
+                const double mx0 = sxi[0] * inv_m;
+                const double mx1 = sxi[1] * inv_m;
+                const double a = (sxxi[0] - mass * mx0 * mx0 + nu0 * var0) * inv_tot;
+                const double b = (sxxi[1] - mass * mx0 * mx1) * inv_tot;
+                const double d = (sxxi[3] - mass * mx1 * mx1 + nu0 * var0) * inv_tot;
+                const double tr = 0.5 * (a + d);
+                const double diff = 0.5 * (a - d);
+                const double rad = std::hypot(diff, b);
+                double l1 = std::clamp(tr - rad, ev_lo, ev_hi);
+                double l2 = std::clamp(tr + rad, ev_lo, ev_hi);
+                double c, s;
+                if (rad <= 1e-15 * (tr + 1e-30)) {
+                    c = 1.0; s = 0.0;
+                } else if (diff >= 0.0) {
+                    const double vx = diff + rad;
+                    const double vy = b;
+                    const double inv_n = 1.0 / std::hypot(vx, vy);
+                    c = vx * inv_n; s = vy * inv_n;
+                    // (c, s) corresponds to l2; (-s, c) to l1
+                    std::swap(l1, l2);
+                } else {
+                    const double vx = -b;
+                    const double vy = diff - rad;
+                    const double inv_n = 1.0 / std::hypot(vx, vy);
+                    c = vx * inv_n; s = vy * inv_n;
+                    // (c, s) corresponds to l2; (-s, c) to l1
+                    std::swap(l1, l2);
+                }
+                const double il1 = 1.0 / l1;
+                const double il2 = 1.0 / l2;
+                po[0] = il1 * c * c + il2 * s * s;
+                po[1] = (il1 - il2) * c * s;
+                po[2] = po[1];
+                po[3] = il1 * s * s + il2 * c * c;
+                logdet[ci] = std::log(l1) + std::log(l2);
+            } else {
+                const double mx0 = sxi[0] * inv_m;
+                const double mx1 = sxi[1] * inv_m;
+                const double mx2 = sxi[2] * inv_m;
+                double C[3][3];
+                C[0][0] = (sxxi[0] - mass * mx0 * mx0 + nu0 * var0) * inv_tot;
+                C[0][1] = (sxxi[1] - mass * mx0 * mx1) * inv_tot;
+                C[0][2] = (sxxi[2] - mass * mx0 * mx2) * inv_tot;
+                C[1][0] = C[0][1];
+                C[1][1] = (sxxi[4] - mass * mx1 * mx1 + nu0 * var0) * inv_tot;
+                C[1][2] = (sxxi[5] - mass * mx1 * mx2) * inv_tot;
+                C[2][0] = C[0][2];
+                C[2][1] = C[1][2];
+                C[2][2] = (sxxi[8] - mass * mx2 * mx2 + nu0 * var0) * inv_tot;
+                double ev[3], V[3][3];
+                sym_eigh_3x3(C, ev, V);
+                for (int k = 0; k < 3; ++k) ev[k] = std::clamp(ev[k], ev_lo, ev_hi);
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 3; ++c) {
+                        po[r * 3 + c] = V[r][0] * V[c][0] / ev[0]
+                                      + V[r][1] * V[c][1] / ev[1]
+                                      + V[r][2] * V[c][2] / ev[2];
+                    }
+                }
+                logdet[ci] = std::log(ev[0]) + std::log(ev[1]) + std::log(ev[2]);
+            }
+        }
+    }
+    return {mn_arr, mc_arr, mu_arr, prec_arr, logdet_arr};
+}
+
+// 13. Deterministic gene-pool accumulation.
+std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>, double>
+accumulate_gene_pools(
+    const ArrI32& g_arr,
+    const ArrF64& w_arr,
+    const ArrI32& prior_arr,
+    const ArrF64& p0_arr,
+    const ArrF64& area_capped_arr,
+    int64_t n_genes
+) {
+    const int64_t n = g_arr.shape(0);
+    const int32_t* g = g_arr.data();
+    const double* w = w_arr.data();
+    const int32_t* prior = prior_arr.data();
+    const double* p0 = p0_arr.data();
+    const double* ac = area_capped_arr.data();
+    py::array_t<double> gn_arr(n_genes), gc_arr(n_genes), gb_arr(n_genes);
+    double* gn = gn_arr.mutable_data();
+    double* gc = gc_arr.mutable_data();
+    double* gb = gb_arr.mutable_data();
+    std::fill(gn, gn + n_genes, 0.0);
+    std::fill(gc, gc + n_genes, 0.0);
+    std::fill(gb, gb + n_genes, 0.0);
+    double area_bg = 0.0;
+    {
+        py::gil_scoped_release release;
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t gi = g[i];
+            const double wi = w[i];
+            const double p = p0[i];
+            const double pfg = 1.0 - p;
+            gb[gi] += wi * p;
+            if (prior[i] > 0) gn[gi] += wi * pfg; else gc[gi] += wi * pfg;
+            area_bg += p * ac[i];
+        }
+    }
+    return {gn_arr, gc_arr, gb_arr, area_bg};
+}
+
+// 14. Deterministic sorted-indices CSR build via canonical row bucket + per-row sort/reduce.
+std::tuple<py::array_t<int32_t>, py::array_t<int32_t>, py::array_t<double>>
+build_cell_gene_csr(
+    const ArrI32& cand_arr,
+    const ArrF64& pfg_arr,
+    const ArrI32& g_arr,
+    const ArrF64& w_arr,
+    int64_t n_cells,
+    int n_threads
+) {
+    const int64_t n = cand_arr.shape(0);
+    const int64_t k_cand = cand_arr.shape(1);
+    const int32_t* cand = cand_arr.data();
+    const double* pfg = pfg_arr.data();
+    const int32_t* g = g_arr.data();
+    const double* w = w_arr.data();
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    std::vector<int64_t> counts(static_cast<size_t>(n_cells), 0);
+    std::vector<int64_t> offsets(static_cast<size_t>(n_cells + 1), 0);
+    std::vector<int32_t> tmp_col;
+    std::vector<double> tmp_val;
+    std::vector<int32_t> out_counts(static_cast<size_t>(n_cells), 0);
+
+    {
+        py::gil_scoped_release release;
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t cb = i * k_cand;
+            for (int64_t s = 0; s < k_cand; ++s) {
+                const int32_t c = cand[cb + s];
+                if (c > 0 && pfg[cb + s] > 1e-4) ++counts[static_cast<size_t>(c - 1)];
+            }
+        }
+        for (int64_t ci = 0; ci < n_cells; ++ci) {
+            offsets[static_cast<size_t>(ci + 1)] = offsets[static_cast<size_t>(ci)] + counts[static_cast<size_t>(ci)];
+        }
+        const int64_t nnz_raw = offsets[static_cast<size_t>(n_cells)];
+        tmp_col.resize(static_cast<size_t>(nnz_raw));
+        tmp_val.resize(static_cast<size_t>(nnz_raw));
+        std::vector<int64_t> cursor = offsets;
+        // Fill in canonical molecule order so stable_sort preserves exact summation order.
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t gi = g[i];
+            const double wi = w[i];
+            const int64_t cb = i * k_cand;
+            for (int64_t s = 0; s < k_cand; ++s) {
+                const int32_t c = cand[cb + s];
+                if (c > 0 && pfg[cb + s] > 1e-4) {
+                    const int64_t pos = cursor[static_cast<size_t>(c - 1)]++;
+                    tmp_col[static_cast<size_t>(pos)] = gi;
+                    tmp_val[static_cast<size_t>(pos)] = wi * pfg[cb + s];
+                }
+            }
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t ci = 0; ci < n_cells; ++ci) {
+            const int64_t s0 = offsets[static_cast<size_t>(ci)];
+            const int64_t s1 = offsets[static_cast<size_t>(ci + 1)];
+            const int64_t len = s1 - s0;
+            if (len == 0) continue;
+            if (len == 1) { out_counts[static_cast<size_t>(ci)] = 1; continue; }
+            std::vector<int64_t> ord(static_cast<size_t>(len));
+            for (int64_t t = 0; t < len; ++t) ord[static_cast<size_t>(t)] = s0 + t;
+            std::stable_sort(ord.begin(), ord.end(), [&](int64_t a, int64_t b) {
+                return tmp_col[static_cast<size_t>(a)] < tmp_col[static_cast<size_t>(b)];
+            });
+            std::vector<int32_t> sc(static_cast<size_t>(len));
+            std::vector<double> sv(static_cast<size_t>(len));
+            for (int64_t t = 0; t < len; ++t) {
+                sc[static_cast<size_t>(t)] = tmp_col[static_cast<size_t>(ord[static_cast<size_t>(t)])];
+                sv[static_cast<size_t>(t)] = tmp_val[static_cast<size_t>(ord[static_cast<size_t>(t)])];
+            }
+            int32_t wpos = 0;
+            tmp_col[static_cast<size_t>(s0)] = sc[0];
+            tmp_val[static_cast<size_t>(s0)] = sv[0];
+            for (int64_t t = 1; t < len; ++t) {
+                if (sc[static_cast<size_t>(t)] == tmp_col[static_cast<size_t>(s0 + wpos)]) {
+                    tmp_val[static_cast<size_t>(s0 + wpos)] += sv[static_cast<size_t>(t)];
+                } else {
+                    ++wpos;
+                    tmp_col[static_cast<size_t>(s0 + wpos)] = sc[static_cast<size_t>(t)];
+                    tmp_val[static_cast<size_t>(s0 + wpos)] = sv[static_cast<size_t>(t)];
+                }
+            }
+            out_counts[static_cast<size_t>(ci)] = wpos + 1;
+        }
+    }
+
+    py::array_t<int32_t> indptr_arr(n_cells + 1);
+    int32_t* indptr = indptr_arr.mutable_data();
+    indptr[0] = 0;
+    for (int64_t ci = 0; ci < n_cells; ++ci) {
+        indptr[ci + 1] = indptr[ci] + out_counts[static_cast<size_t>(ci)];
+    }
+    const int64_t nnz = indptr[n_cells];
+    py::array_t<int32_t> indices_arr(nnz);
+    py::array_t<double> data_arr(nnz);
+    int32_t* indices = indices_arr.mutable_data();
+    double* data = data_arr.mutable_data();
+
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t ci = 0; ci < n_cells; ++ci) {
+            const int32_t cnt = out_counts[static_cast<size_t>(ci)];
+            if (cnt == 0) continue;
+            const int64_t src_off = offsets[static_cast<size_t>(ci)];
+            const int32_t dst_off = indptr[ci];
+            std::memcpy(indices + dst_off, tmp_col.data() + src_off, static_cast<size_t>(cnt) * sizeof(int32_t));
+            std::memcpy(data + dst_off, tmp_val.data() + src_off, static_cast<size_t>(cnt) * sizeof(double));
+        }
+    }
+    return {indptr_arr, indices_arr, data_arr};
+}
+
+// 15. Weighted surface squared-distance sums (deterministic sequential).
+std::pair<double, double> weighted_surface_sums(
+    const ArrI32& prior_arr,
+    const ArrF64& w_arr,
+    const ArrF64& pfg_arr,
+    const ArrF64& ds_arr,
+    const ArrBool& hs_arr
+) {
+    const int64_t n = pfg_arr.shape(0);
+    const int64_t k_cand = pfg_arr.shape(1);
+    const int32_t* prior = prior_arr.data();
+    const double* w = w_arr.data();
+    const double* pfg = pfg_arr.data();
+    const double* ds = ds_arr.data();
+    const bool* hs = hs_arr.data();
+    double ws_sum = 0.0, d2_sum = 0.0;
+    {
+        py::gil_scoped_release release;
+        for (int64_t i = 0; i < n; ++i) {
+            if (prior[i] > 0) continue;
+            const double wi = w[i];
+            const int64_t cb = i * k_cand;
+            for (int64_t s = 0; s < k_cand; ++s) {
+                if (!hs[cb + s]) continue;
+                const double p = pfg[cb + s];
+                if (p <= 0.0) continue;
+                const double wp = wi * p;
+                const double d = ds[cb + s];
+                ws_sum += wp;
+                d2_sum += wp * d * d;
+            }
+        }
+    }
+    return {ws_sum, d2_sum};
+}
+
+// 16. Remap merged cell IDs in candidate slots and sum duplicate probabilities.
+void remap_merged_candidates(
+    ArrI32Mut& cand_arr,
+    ArrF64Mut& pfg_arr,
+    ArrF64Mut& ds_arr,
+    ArrBoolMut& hs_arr,
+    const ArrI64& parent_arr,
+    int n_threads
+) {
+    const int64_t n = cand_arr.shape(0);
+    const int64_t k_cand = cand_arr.shape(1);
+    int32_t* cand = cand_arr.mutable_data();
+    double* pfg = pfg_arr.mutable_data();
+    double* ds = ds_arr.mutable_data();
+    bool* hs = hs_arr.mutable_data();
+    const int64_t* parent = parent_arr.data();
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t cb = i * k_cand;
+            for (int64_t s = 0; s < k_cand; ++s) {
+                const int32_t c = cand[cb + s];
+                if (c <= 0) continue;
+                const int32_t rc = static_cast<int32_t>(parent[c - 1] + 1);
+                if (rc == c) continue;
+                int64_t found = -1;
+                for (int64_t t = 0; t < k_cand; ++t) {
+                    if (cand[cb + t] == rc) { found = t; break; }
+                }
+                if (found >= 0) {
+                    pfg[cb + found] += pfg[cb + s];
+                    if (hs[cb + s] && ((!hs[cb + found]) || ds[cb + s] < ds[cb + found])) {
+                        ds[cb + found] = ds[cb + s];
+                        hs[cb + found] = true;
+                    }
+                    cand[cb + s] = 0;
+                    pfg[cb + s] = 0.0;
+                    ds[cb + s] = kHuge;
+                    hs[cb + s] = false;
+                } else {
+                    cand[cb + s] = rc;
+                }
+            }
+        }
+    }
+}
+
+// 17. Deterministic argmax assignment.
+std::pair<py::array_t<int64_t>, py::array_t<double>> argmax_assign(
+    const ArrI32& cand_arr,
+    const ArrF64& p0_arr,
+    const ArrF64& pfg_arr,
+    int n_threads
+) {
+    const int64_t n = cand_arr.shape(0);
+    const int64_t k_cand = cand_arr.shape(1);
+    const int32_t* cand = cand_arr.data();
+    const double* p0 = p0_arr.data();
+    const double* pfg = pfg_arr.data();
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    py::array_t<int64_t> cid_arr(n);
+    py::array_t<double> post_arr(n);
+    int64_t* cid = cid_arr.mutable_data();
+    double* post = post_arr.mutable_data();
+
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t cb = i * k_cand;
+            double bp = p0[i];
+            int64_t bc = 0;
+            for (int64_t s = 0; s < k_cand; ++s) {
+                const int32_t c = cand[cb + s];
+                if (c > 0) {
+                    const double p = pfg[cb + s];
+                    if (p > bp || (p == bp && static_cast<int64_t>(c) < bc)) {
+                        bp = p;
+                        bc = static_cast<int64_t>(c);
+                    }
+                }
+            }
+            cid[i] = bc;
+            post[i] = bp;
+        }
+    }
+    return {cid_arr, post_arr};
+}
+
+// 18. Deterministic sequential sum of a 1D float64 array.
+double deterministic_sum_1d(const ArrF64& arr) {
+    const int64_t n = arr.shape(0);
+    const double* p = arr.data();
+    double s = 0.0;
+    {
+        py::gil_scoped_release release;
+        for (int64_t i = 0; i < n; ++i) s += p[i];
+    }
+    return s;
+}
+
+bool has_openmp() {
+#ifdef _OPENMP
+    return true;
+#else
+    return false;
+#endif
+}
+
+
+// 19. Local inhomogeneous-Poisson null statistics on candidate density maxima.
+// Computes, for each maximum m using its k2-NN ball:
+//   - z_sp_eff[m]: isotropy-weighted linearly-detrended MAD-variance z-score of Y = 2 ln r_{k1}
+//   - z_iso_gn[m]: second-smallest angular-quadrant unbiased two-sample MMD^2 z-score (core vs ring)
+//   - lam_meso[m]: outer mesoscale weighted density
+//   - y_med[m]: median Y in the ball
+// Quadrant boundaries are aligned to the global PCA axis (ux, uy) passed by the caller so the
+// test is strictly SO(2) rotation-invariant and never triggers on 1D half-plane boundaries.
+std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>, py::array_t<double>>
+local_null_statistics(
+    const ArrF64& x_arr,
+    const ArrF64& y_arr,
+    const ArrF64& w_arr,
+    const ArrF64& Y_arr,
+    const ArrI32& g_arr,
+    const ArrF64& wg_arr,
+    const ArrI64& m_idx_arr,
+    const ArrF64& dm_arr,
+    const ArrI64& nnm_arr,
+    int k1,
+    double v_ref,
+    double var_g_glob,
+    double ux,
+    double uy,
+    bool do_gene,
+    int n_threads
+) {
+    const int64_t M = m_idx_arr.shape(0);
+    const int64_t kp1 = nnm_arr.shape(1);
+    const int64_t k2 = kp1 - 1;
+    const double* xp = x_arr.data();
+    const double* yp = y_arr.data();
+    const double* wp = w_arr.data();
+    const double* Yp = Y_arr.data();
+    const int32_t* gp = g_arr.data();
+    const double* wgp = wg_arr.data();
+    const int64_t* midx = m_idx_arr.data();
+    const double* dm = dm_arr.data();
+    const int64_t* nnm = nnm_arr.data();
+
+    py::array_t<double> zsp_arr(M), zgn_arr(M), lmeso_arr(M), ymed_arr(M);
+    double* zsp = zsp_arr.mutable_data();
+    double* zgn = zgn_arr.mutable_data();
+    double* lmeso = lmeso_arr.mutable_data();
+    double* ymed = ymed_arr.mutable_data();
+
+    const int64_t k_core = std::max<int64_t>(4, std::min<int64_t>(40, k2 / 4));
+    const double n_eff_loc = std::max(static_cast<double>(k2) / std::max(static_cast<double>(k1), 1.0), 2.0);
+    const double se_v = std::sqrt(2.0 / (0.3675 * n_eff_loc));
+    const double mad_c = 1.4826022185076024;
+    const int nt = clamp_threads(n_threads);
+    (void)nt;
+
+    auto run_sorted_hom = [&](const std::vector<int32_t>& gs, double& h_val, double& mu_val) {
+        const size_t sz = gs.size();
+        if (sz < 2) { h_val = 0.0; mu_val = 0.0; return; }
+        double s_pair = 0.0;
+        double s_mu = 0.0;
+        size_t i = 0;
+        const double inv_n = 1.0 / static_cast<double>(sz);
+        while (i < sz) {
+            size_t j = i + 1;
+            const int32_t gv = gs[i];
+            while (j < sz && gs[j] == gv) ++j;
+            const double c = static_cast<double>(j - i);
+            const double wv = wgp[gv];
+            s_pair += c * (c - 1.0) * wv;
+            const double pv = c * inv_n;
+            s_mu += pv * pv * wv;
+            i = j;
+        }
+        h_val = s_pair / (static_cast<double>(sz) * static_cast<double>(sz - 1));
+        mu_val = s_mu;
+    };
+
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t b = 0; b < M; ++b) {
+            const int64_t mi = midx[b];
+            const double xm = xp[mi];
+            const double ym = yp[mi];
+            const int64_t base = b * kp1;
+
+            if (k2 < 12) {
+                zsp[b] = 0.0; zgn[b] = 0.0; lmeso[b] = kEps; ymed[b] = Yp[mi];
+                continue;
+            }
+
+            std::vector<double> dx(static_cast<size_t>(k2));
+            std::vector<double> dy(static_cast<size_t>(k2));
+            std::vector<double> yn(static_cast<size_t>(k2));
+            std::vector<double> dtmp(static_cast<size_t>(k2));
+            double w_sum = 0.0;
+            for (int64_t t = 0; t < k2; ++t) {
+                const int64_t j = nnm[base + 1 + t];
+                dx[static_cast<size_t>(t)] = xp[j] - xm;
+                dy[static_cast<size_t>(t)] = yp[j] - ym;
+                yn[static_cast<size_t>(t)] = Yp[j];
+                dtmp[static_cast<size_t>(t)] = dm[base + 1 + t];
+                w_sum += wp[j];
+            }
+            const double rk2 = std::max(dtmp.back(), 1e-6);
+            lmeso[b] = std::max(w_sum / (kPi * rk2 * rk2), kEps);
+
+            // Median distance and median Y
+            std::vector<double> ys = yn;
+            std::nth_element(ys.begin(), ys.begin() + k2 / 2, ys.end());
+            ymed[b] = ys[static_cast<size_t>(k2 / 2)];
+
+            std::nth_element(dtmp.begin(), dtmp.begin() + k2 / 2, dtmp.end());
+            const double rs = std::max(dtmp[static_cast<size_t>(k2 / 2)], 1e-12);
+
+            double mx = 0.0, my = 0.0, myn = 0.0;
+            for (int64_t t = 0; t < k2; ++t) {
+                dx[static_cast<size_t>(t)] /= rs;
+                dy[static_cast<size_t>(t)] /= rs;
+                mx += dx[static_cast<size_t>(t)];
+                my += dy[static_cast<size_t>(t)];
+                myn += yn[static_cast<size_t>(t)];
+            }
+            const double inv_k2 = 1.0 / static_cast<double>(k2);
+            mx *= inv_k2; my *= inv_k2; myn *= inv_k2;
+            const double asym = std::hypot(mx, my);
+            const double iso_w = std::clamp(1.0 - asym * asym, 0.0, 1.0);
+
+            double sxx = 1e-12, syy = 1e-12, sxy = 0.0, sxy_y = 0.0, sxx_y = 0.0;
+            for (int64_t t = 0; t < k2; ++t) {
+                const double uxv = dx[static_cast<size_t>(t)] - mx;
+                const double uyv = dy[static_cast<size_t>(t)] - my;
+                const double ycv = yn[static_cast<size_t>(t)] - myn;
+                sxx += uxv * uxv;
+                syy += uyv * uyv;
+                sxy += uxv * uyv;
+                sxx_y += uxv * ycv;
+                sxy_y += uyv * ycv;
+            }
+            const double det = std::max(sxx * syy - sxy * sxy, 1e-12);
+            const double bx = (syy * sxx_y - sxy * sxy_y) / det;
+            const double by = (sxx * sxy_y - sxy * sxx_y) / det;
+
+            std::vector<double> resid(static_cast<size_t>(k2));
+            for (int64_t t = 0; t < k2; ++t) {
+                resid[static_cast<size_t>(t)] = (yn[static_cast<size_t>(t)] - myn)
+                    - bx * (dx[static_cast<size_t>(t)] - mx)
+                    - by * (dy[static_cast<size_t>(t)] - my);
+            }
+            std::vector<double> rtmp = resid;
+            std::nth_element(rtmp.begin(), rtmp.begin() + k2 / 2, rtmp.end());
+            double rmed = rtmp[static_cast<size_t>(k2 / 2)];
+            if ((k2 & 1) == 0) {
+                const double lo = *std::max_element(rtmp.begin(), rtmp.begin() + k2 / 2);
+                rmed = 0.5 * (rmed + lo);
+            }
+            for (int64_t t = 0; t < k2; ++t) rtmp[static_cast<size_t>(t)] = std::abs(resid[static_cast<size_t>(t)] - rmed);
+            std::nth_element(rtmp.begin(), rtmp.begin() + k2 / 2, rtmp.end());
+            double mad = rtmp[static_cast<size_t>(k2 / 2)];
+            if ((k2 & 1) == 0) {
+                const double lo = *std::max_element(rtmp.begin(), rtmp.begin() + k2 / 2);
+                mad = 0.5 * (mad + lo);
+            }
+            const double v_loc = (mad_c * mad) * (mad_c * mad);
+            zsp[b] = ((v_loc / std::max(v_ref, kEps)) - 1.0) / se_v * iso_w;
+
+            if (!do_gene || k2 < 64) {
+                zgn[b] = 0.0;
+                continue;
+            }
+
+            // 4 PCA-aligned angular quadrants for ring vs core two-sample unbiased MMD^2
+            std::vector<int32_t> g_core(static_cast<size_t>(k_core));
+            for (int64_t t = 0; t < k_core; ++t) {
+                g_core[static_cast<size_t>(t)] = gp[nnm[base + 1 + t]];
+            }
+            std::sort(g_core.begin(), g_core.end());
+            double h_cc = 0.0, mu_c = 0.0;
+            run_sorted_hom(g_core, h_cc, mu_c);
+
+            std::vector<int32_t> g_quad[4];
+            for (int64_t t = k_core; t < k2; ++t) {
+                const int64_t j = nnm[base + 1 + t];
+                const double rdx = xp[j] - xm;
+                const double rdy = yp[j] - ym;
+                const double px = rdx * ux + rdy * uy;
+                const double pyv = -rdx * uy + rdy * ux;
+                const int q = (px >= 0.0 ? 0 : 1) + (pyv >= 0.0 ? 0 : 2);
+                g_quad[q].push_back(gp[j]);
+            }
+
+            double z_qs[4] = {0.0, 0.0, 0.0, 0.0};
+            for (int q = 0; q < 4; ++q) {
+                const size_t nq = g_quad[q].size();
+                if (nq < 15) { z_qs[q] = 0.0; continue; }
+                std::sort(g_quad[q].begin(), g_quad[q].end());
+                double h_qq = 0.0, mu_q = 0.0;
+                run_sorted_hom(g_quad[q], h_qq, mu_q);
+
+                // Cross term h_cq via sorted two-pointer merge + pooled variance
+                double h_cq_sum = 0.0;
+                double s_p2w = 0.0, s_p2w2 = 0.0;
+                size_t ic = 0, iq = 0;
+                const double inv_tot = 1.0 / static_cast<double>(g_core.size() + nq);
+                while (ic < g_core.size() || iq < nq) {
+                    int32_t gv;
+                    if (iq == nq || (ic < g_core.size() && g_core[ic] < g_quad[q][iq])) {
+                        gv = g_core[ic];
+                    } else if (ic == g_core.size() || g_quad[q][iq] < g_core[ic]) {
+                        gv = g_quad[q][iq];
+                    } else {
+                        gv = g_core[ic];
+                    }
+                    double cc = 0.0, cq = 0.0;
+                    while (ic < g_core.size() && g_core[ic] == gv) { ++ic; cc += 1.0; }
+                    while (iq < nq && g_quad[q][iq] == gv) { ++iq; cq += 1.0; }
+                    const double wv = wgp[gv];
+                    if (cc > 0.0 && cq > 0.0) h_cq_sum += cc * cq * wv;
+                    const double pp = (cc + cq) * inv_tot;
+                    s_p2w += pp * pp * wv;
+                    s_p2w2 += pp * pp * wv * wv;
+                }
+                const double h_cq = h_cq_sum / (static_cast<double>(g_core.size()) * static_cast<double>(nq));
+                const double stat = h_cc + h_qq - 2.0 * h_cq;
+                const double var_pool = std::max(std::max(s_p2w2 - s_p2w * s_p2w, 0.5 * var_g_glob), 1e-8);
+                const double fac = 1.0 / static_cast<double>(g_core.size()) + 1.0 / static_cast<double>(nq);
+                const double se_q = std::sqrt(2.0 * var_pool) * fac;
+                z_qs[q] = stat / std::max(se_q, 1e-8);
+            }
+            std::sort(z_qs, z_qs + 4);
+            // Second-smallest quadrant: 0 on any 1D half-plane/gradient, positive on enclosed 2D cells
+            // even when touching one same-type neighbor cell.
+            zgn[b] = z_qs[1];
+        }
+    }
+    return {zsp_arr, zgn_arr, lmeso_arr, ymed_arr};
+}
+
+}  // namespace
+
+PYBIND11_MODULE(_core, m) {
+    m.doc() = "SEPTUM deterministic C++20 segmentation kernels";
+    m.def("compute_density_and_smooth", &compute_density_and_smooth);
+    m.def("pearson_homophily_sums", &pearson_homophily_sums);
+    m.def("z_split_homophily_sums", &z_split_homophily_sums);
+    m.def("find_local_maxima_and_prior_cover", &find_local_maxima_and_prior_cover);
+    m.def("build_initial_candidates", &build_initial_candidates);
+    m.def("seed_peak_owners", &seed_peak_owners);
+    m.def("refresh_candidates_from_knn", &refresh_candidates_from_knn);
+    m.def("compute_kde_support", &compute_kde_support);
+    m.def("compute_log_affinities", &compute_log_affinities);
+    m.def("solve_unbalanced_sinkhorn", &solve_unbalanced_sinkhorn);
+    m.def("sinkhorn_col_mass", &sinkhorn_col_mass);
+    m.def("accumulate_moments_and_gaussians", &accumulate_moments_and_gaussians);
+    m.def("accumulate_gene_pools", &accumulate_gene_pools);
+    m.def("build_cell_gene_csr", &build_cell_gene_csr);
+    m.def("weighted_surface_sums", &weighted_surface_sums);
+    m.def("remap_merged_candidates", &remap_merged_candidates);
+    m.def("argmax_assign", &argmax_assign);
+    m.def("deterministic_sum_1d", &deterministic_sum_1d);
+    m.def("local_null_statistics", &local_null_statistics);
+    m.def("has_openmp", &has_openmp);
+}
