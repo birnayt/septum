@@ -225,12 +225,13 @@ def compute_log_affinities(
     qtype, phitype, mnuc_g, mcyto_g, pbg,
     alpha_within: float, use_gene: bool, sigma_surf: float,
     kappa_prior: float, b_prior_bonus: float, log_lam_med: float,
-    lam_bg, r_dens: float, bf_gate, beta_kde: float,
+    lam_bg, r_dens: float, bf_gate, kde_smooth: float,
+    pavg, beta_g, z_fg_n: float, z_fg_c: float,
     n_threads: int = 1,
 ):
-    _ = n_threads
+    _ = (n_threads, kde0)
     n, k_cand = cand.shape
-    inv_2sig2 = 0.5 / max(sigma_surf * sigma_surf, 1e-8)
+    inv_sig = 1.0 / max(sigma_surf, 1e-4)
     lam_bg_arr = np.asarray(lam_bg, dtype=np.float64)
     bf_gate_arr = np.asarray(bf_gate, dtype=np.float64)
     L0 = np.zeros(n, dtype=np.float64)
@@ -243,9 +244,20 @@ def compute_log_affinities(
         log_lam_hat = log_lam_med + r_dens * (math.log(max(float(lam[i]), _EPS)) - log_lam_med)
         base_fg = (log_lam_hat - math.log(max(float(lam_bg_arr[i]), _EPS))) + float(bf_gate_arr[i])
         kz = max(float(kdez[i]), _EPS) if use_kde else 1.0
-        q0 = (float(kde0[i]) / kz) if use_kde else 0.0
+        alp_kde = kde_smooth * kz
+        kdefg_max = float(kde0[i]) if use_kde else 0.0
+        if use_kde:
+            for s0 in range(k_cand):
+                c0 = int(cand[i, s0])
+                if c0 > 0 and active[c0 - 1]:
+                    v0 = float(kdefg[i, s0])
+                    if v0 > kdefg_max:
+                        kdefg_max = v0
         m_comp_g = float(mnuc_g[gi] if is_nuc else mcyto_g[gi])
         log_pbg = math.log(max(float(pbg[gi]), _EPS))
+        z_fg_comp = float(z_fg_n if is_nuc else z_fg_c)
+        log_pavg_c = math.log(max((float(pavg[gi]) * m_comp_g) / max(z_fg_comp, _EPS), _EPS)) if use_gene else 0.0
+        bg_gi = float(beta_g[gi]) if use_gene else 0.0
         for s in range(k_cand):
             c = int(cand[i, s])
             if c <= 0 or not active[c - 1]:
@@ -255,11 +267,11 @@ def compute_log_affinities(
             d2_mah = float(dx @ prec[ci] @ dx)
             term_mah = -0.5 * d2_mah - 0.25 * (float(logdet[ci]) - logdet_ref)
             if kappa_prior > 1e-6 and ds[i, s] < 1e8:
-                term_surf = -float(ds[i, s]) ** 2 * inv_2sig2
+                term_surf = 1.0 - float(ds[i, s]) * inv_sig
                 term_spatial = kappa_prior * term_surf + (1.0 - kappa_prior) * term_mah
             else:
                 term_spatial = term_mah
-            term_kde = beta_kde * ((float(kdefg[i, s]) / kz) - q0) if use_kde else 0.0
+            term_kde = math.log((float(kdefg[i, s]) + alp_kde) / (kdefg_max + alp_kde)) if use_kde else 0.0
             term_gene = 0.0
             if use_gene:
                 mu_cg = float(qtype[ci] @ phitype[:, gi])
@@ -274,7 +286,7 @@ def compute_log_affinities(
                 theta_cg = (n_cg_loo + alpha_within * mu_cg) / max(denom_cg, _EPS)
                 z_norm = float(cell_zn[ci] if is_nuc else cell_zc[ci])
                 p_cg = (theta_cg * m_comp_g) / max(z_norm, _EPS)
-                term_gene = wi * (math.log(max(p_cg, _EPS)) - log_pbg)
+                term_gene = wi * ((log_pavg_c - log_pbg) + bg_gi * (math.log(max(p_cg, _EPS)) - log_pavg_c))
             Lfg[i, s] = base_fg + term_spatial + term_kde + term_gene + (b_prior_bonus if pi == c else 0.0)
     return L0, Lfg
 
@@ -437,7 +449,7 @@ def build_cell_gene_csr(cand, pfg, g, w, n_cells: int, n_threads: int = 1):
 def weighted_surface_sums(prior, w, pfg, ds, hs):
     cyto = (prior == 0)[:, None] & hs & (pfg > 0.0)
     wp = w[:, None] * np.where(cyto, pfg, 0.0)
-    return float(np.sum(wp)), float(np.sum(wp * ds * ds))
+    return float(np.sum(wp)), float(np.sum(wp * ds))
 
 
 def remap_merged_candidates(cand, pfg, ds, hs, parent, n_threads: int = 1):
@@ -496,8 +508,9 @@ def deterministic_sum_1d(arr) -> float:
 
 
 def local_null_statistics(
-    x, y, w, Y, g, wg, m_idx, dm, nnm,
-    k1: int, v_ref: float, var_g_glob: float, ux: float, uy: float, do_gene: bool, n_threads: int = 1,
+    x, y, w, Ys, Ym, Yb, g, wg, m_idx, dm, nnm,
+    k_small: int, k_big: int, psi_s: float, psi_b: float, thin_scale: float,
+    var_g_glob: float, ux: float, uy: float, do_gene: bool, n_threads: int = 1,
 ):
     _ = n_threads
     M = len(m_idx)
@@ -508,74 +521,125 @@ def local_null_statistics(
     ymed = np.zeros(M, dtype=np.float64)
     if k2 < 12:
         if M > 0:
-            ymed[:] = Y[m_idx]
+            ymed[:] = Ym[m_idx]
         return zsp, zgn, lmeso, ymed
     k_core = max(4, min(40, k2 // 4))
-    se_v = math.sqrt(2.0 / (0.3675 * max(k2 / max(float(k1), 1.0), 2.0)))
-    mad_c = 1.4826022185076024
+    k_eff = max(float(k2) * max(float(thin_scale), 1.0), 1.0)
+    def _sat_upper(kk: int) -> float:
+        a0 = kk // 2
+        s1 = s2 = 0.0
+        for m in range(1, kk + 1):
+            c = float(min(kk - a0, kk - m + 1))
+            s1 += c
+            s2 += c * c
+        return (s1 * s1) / max(s2, _EPS)
+
+    df_s = 1.0 / (1.0 + 6.0 * _sat_upper(k_small) / k_eff)
+    df_b = 1.0 / (1.0 + 6.0 * _sat_upper(k_big) / k_eff)
+    mu_0 = math.log(df_b / df_s)
+    se_0 = math.sqrt(float(k_big) / k_eff + 2.0 / float(k2))
+    can_ratio = (k_big > k_small) and (k2 >= max(24, k_big + 4))
+    sqrt2 = math.sqrt(2.0)
+    eye6 = 1e-10 * np.eye(6, dtype=np.float64)
+    off_c = np.triu(np.ones((k_core, k_core), dtype=bool), k=1)
+
     for b in range(M):
         mi = int(m_idx[b])
         nb = nnm[b, 1:]
-        dx = x[nb] - x[mi]
-        dy = y[nb] - y[mi]
-        yn = Y[nb]
+        rdx = x[nb] - x[mi]
+        rdy = y[nb] - y[mi]
+        ys_v = Ys[nb]
+        ym_v = Ym[nb]
+        yb_v = Yb[nb]
         rk2 = max(float(dm[b, k2]), 1e-6)
         lmeso[b] = max(float(np.sum(w[nb])) / (math.pi * rk2 * rk2), _EPS)
-        ys = np.sort(yn)
-        ymed[b] = float(ys[k2 // 2])
+        yms = np.sort(ym_v)
+        ymed[b] = float(yms[k2 // 2])
         ds_sorted = np.sort(dm[b, 1:])
         rs = max(float(ds_sorted[k2 // 2]), 1e-12)
-        dxn = dx / rs
-        dyn = dy / rs
+        dxn = rdx / rs
+        dyn = rdy / rs
         mx = float(np.mean(dxn))
         my = float(np.mean(dyn))
-        myn = float(np.mean(yn))
         iso_w = max(0.0, min(1.0, 1.0 - (mx * mx + my * my)))
-        uxv = dxn - mx
-        uyv = dyn - my
-        ycv = yn - myn
-        sxx = float(np.sum(uxv * uxv)) + 1e-12
-        syy = float(np.sum(uyv * uyv)) + 1e-12
-        sxy = float(np.sum(uxv * uyv))
-        det = max(sxx * syy - sxy * sxy, 1e-12)
-        bx = (syy * float(np.sum(uxv * ycv)) - sxy * float(np.sum(uyv * ycv))) / det
-        by = (sxx * float(np.sum(uyv * ycv)) - sxy * float(np.sum(uxv * ycv))) / det
-        resid = ycv - bx * uxv - by * uyv
-        rmed = float(np.median(resid))
-        mad = float(np.median(np.abs(resid - rmed)))
-        v_loc = (mad_c * mad) ** 2
-        zsp[b] = ((v_loc / max(v_ref, _EPS)) - 1.0) / se_v * iso_w
+
+        f_micro = 1.0
+        z_sp_val = 0.0
+        if can_ratio and iso_w > 0.0:
+            uxv = dxn - mx
+            uyv = dyn - my
+            X = np.column_stack([np.ones(k2), uxv, uyv, uxv * uxv, sqrt2 * uxv * uyv, uyv * uyv])
+            A = X.T @ X + eye6
+            try:
+                L = np.linalg.cholesky(A)
+                cs = np.linalg.solve(L.T, np.linalg.solve(L, X.T @ ys_v))
+                cb = np.linalg.solve(L.T, np.linalg.solve(L, X.T @ yb_v))
+                fs = float(np.mean((ys_v - X @ cs) ** 2)) / max(float(psi_s), _EPS)
+                fb = float(np.mean((yb_v - X @ cb) ** 2)) / max(float(psi_b), _EPS)
+                if fs > 1e-12 and fb > 1e-12:
+                    f_micro = (float(k_big) * fs - float(k_small) * fb) / float(k_big - k_small)
+                    z_sp_val = ((math.log(fb / max(fs, df_s)) - mu_0) / max(se_0, _EPS)) * iso_w
+            except np.linalg.LinAlgError:
+                pass
+        zsp[b] = z_sp_val
 
         if (not do_gene) or k2 < 64:
             continue
-        gc = g[nb[:k_core]]
-        uc, cc = np.unique(gc, return_counts=True)
-        h_cc = float(np.sum(cc * (cc - 1.0) * wg[uc])) / (k_core * (k_core - 1.0))
-        dxr = dx[k_core:]
-        dyr = dy[k_core:]
+        r_excl = math.exp(0.5 * ymed[b])
+        re2 = r_excl * r_excl
+        gc_raw = g[nb[:k_core]]
+        xc = rdx[:k_core]
+        yc = rdy[:k_core]
+        dc2 = (xc[:, None] - xc[None, :]) ** 2 + (yc[:, None] - yc[None, :]) ** 2
+        ok_c = off_c & (dc2 >= re2)
+        n_cc = int(np.sum(ok_c))
+        if n_cc < 10:
+            continue
+        h_cc = float(np.sum((ok_c & (gc_raw[:, None] == gc_raw[None, :])) * wg[gc_raw][:, None])) / float(n_cc)
+
+        dxr = rdx[k_core:]
+        dyr = rdy[k_core:]
         px = dxr * ux + dyr * uy
         pyv = -dxr * uy + dyr * ux
         qr = np.where(px >= 0.0, 0, 1) + np.where(pyv >= 0.0, 0, 2)
         gr = g[nb[k_core:]]
+        f_disp = math.sqrt(max(f_micro, 1.0))
         z_qs = []
         for q in range(4):
-            gq = gr[qr == q]
-            nq = len(gq)
+            mq = qr == q
+            nq = int(np.sum(mq))
             if nq < 15:
                 z_qs.append(0.0)
                 continue
-            uq, cq = np.unique(gq, return_counts=True)
-            h_qq = float(np.sum(cq * (cq - 1.0) * wg[uq])) / (nq * (nq - 1.0))
-            all_g = np.concatenate([gc, gq])
+            gq = gr[mq]
+            xq = dxr[mq]
+            yq = dyr[mq]
+            off_q = np.triu(np.ones((nq, nq), dtype=bool), k=1)
+            dq2 = (xq[:, None] - xq[None, :]) ** 2 + (yq[:, None] - yq[None, :]) ** 2
+            ok_q = off_q & (dq2 >= re2)
+            n_qq = int(np.sum(ok_q))
+            if n_qq < 10:
+                z_qs.append(0.0)
+                continue
+            dcq2 = (xc[:, None] - xq[None, :]) ** 2 + (yc[:, None] - yq[None, :]) ** 2
+            ok_cq = dcq2 >= re2
+            n_cq = int(np.sum(ok_cq))
+            if n_cq < 10:
+                z_qs.append(0.0)
+                continue
+            h_qq = float(np.sum((ok_q & (gq[:, None] == gq[None, :])) * wg[gq][:, None])) / float(n_qq)
+            h_cq = float(np.sum((ok_cq & (gc_raw[:, None] == gq[None, :])) * wg[gc_raw][:, None])) / float(n_cq)
+            all_g = np.concatenate([gc_raw, gq])
             up, cp_cnt = np.unique(all_g, return_counts=True)
             pp = cp_cnt / float(k_core + nq)
             s_p2w = float(np.sum(pp * pp * wg[up]))
             s_p2w2 = float(np.sum(pp * pp * wg[up] * wg[up]))
-            common, ic, iq = np.intersect1d(uc, uq, assume_unique=True, return_indices=True)
-            h_cq = float(np.sum(cc[ic] * cq[iq] * wg[common])) / (k_core * nq)
             stat = h_cc + h_qq - 2.0 * h_cq
             var_pool = max(s_p2w2 - s_p2w * s_p2w, 0.5 * var_g_glob, 1e-8)
-            se_q = math.sqrt(2.0 * var_pool) * (1.0 / k_core + 1.0 / nq)
+            full_cc = 0.5 * float(k_core) * float(k_core - 1)
+            full_qq = 0.5 * float(nq) * float(nq - 1)
+            fac = math.sqrt(full_cc / float(n_cc)) / float(k_core) + math.sqrt(full_qq / float(n_qq)) / float(nq)
+            se_q = math.sqrt(2.0 * var_pool) * fac * f_disp
             z_qs.append(stat / max(se_q, 1e-8))
         z_qs.sort()
         zgn[b] = z_qs[1]

@@ -146,7 +146,8 @@ class CudaKernels:
         qtype, phitype, mnuc_g, mcyto_g, pbg,
         alpha_within: float, use_gene: bool, sigma_surf: float,
         kappa_prior: float, b_prior_bonus: float, log_lam_med: float,
-        lam_bg, r_dens: float, bf_gate, beta_kde: float,
+        lam_bg, r_dens: float, bf_gate, kde_smooth: float,
+        pavg, beta_g, z_fg_n: float, z_fg_c: float,
         n_threads: int = 1,
     ):
         _ = n_threads
@@ -155,7 +156,7 @@ class CudaKernels:
         n, k_cand = cand.shape
         n_genes = phitype.shape[1]
         eps = 1e-12
-        inv_2sig2 = 0.5 / max(sigma_surf * sigma_surf, 1e-8)
+        inv_sig = 1.0 / max(sigma_surf, 1e-4)
         t_lbg = torch.from_numpy(np.ascontiguousarray(lam_bg, dtype=np.float64)).to(dev)
         t_bfg = torch.from_numpy(np.ascontiguousarray(bf_gate, dtype=np.float64)).to(dev)
 
@@ -183,7 +184,7 @@ class CudaKernels:
         d2_mah = torch.einsum("nki,nkij,nkj->nk", dx, t_prec[c_idx], dx)
         term_mah = -0.5 * d2_mah - 0.25 * (t_ld[c_idx] - logdet_ref)
         if kappa_prior > 1e-6:
-            term_surf = -t_ds * t_ds * inv_2sig2
+            term_surf = 1.0 - t_ds * inv_sig
             term_spatial = torch.where(t_ds < 1e8, kappa_prior * term_surf + (1.0 - kappa_prior) * term_mah, term_mah)
         else:
             term_spatial = term_mah
@@ -192,7 +193,9 @@ class CudaKernels:
             t_k0 = torch.from_numpy(np.ascontiguousarray(kde0, dtype=np.float64)).to(dev)
             t_kf = torch.from_numpy(np.ascontiguousarray(kdefg, dtype=np.float64)).to(dev)
             t_kz = torch.clamp(torch.from_numpy(np.ascontiguousarray(kdez, dtype=np.float64)).to(dev), min=eps)
-            term_kde = beta_kde * (t_kf / t_kz.unsqueeze(1) - (t_k0 / t_kz).unsqueeze(1))
+            t_kmax = torch.maximum(torch.where(valid, t_kf, torch.zeros_like(t_kf)).max(dim=1, keepdim=True).values, t_k0.unsqueeze(1))
+            t_alp = (kde_smooth * t_kz).unsqueeze(1)
+            term_kde = torch.log((t_kf + t_alp) / (t_kmax + t_alp))
         else:
             term_kde = 0.0
 
@@ -237,10 +240,19 @@ class CudaKernels:
             m_comp_i = torch.where(in_exp, mng_i, mcg_i)
             p_cg = (theta_cg * m_comp_i) / torch.clamp(z_norm, min=eps)
             log_pbg_i = torch.log(torch.clamp(t_pbg[t_g], min=eps)).unsqueeze(1)
-            term_gene = t_w.unsqueeze(1) * (torch.log(torch.clamp(p_cg, min=eps)) - log_pbg_i)
+            t_pavg = torch.from_numpy(np.ascontiguousarray(pavg, dtype=np.float64)).to(dev)
+            t_betag = torch.from_numpy(np.ascontiguousarray(beta_g, dtype=np.float64)).to(dev)
+            z_fg_comp = torch.where(
+                in_exp,
+                torch.full_like(in_exp, max(float(z_fg_n), eps), dtype=torch.float64),
+                torch.full_like(in_exp, max(float(z_fg_c), eps), dtype=torch.float64),
+            )
+            log_pavg_i = torch.log(torch.clamp((t_pavg[t_g].unsqueeze(1) * m_comp_i) / z_fg_comp, min=eps))
+            bg_i = t_betag[t_g].unsqueeze(1)
+            term_gene = t_w.unsqueeze(1) * ((log_pavg_i - log_pbg_i) + bg_i * (torch.log(torch.clamp(p_cg, min=eps)) - log_pavg_i))
         else:
             term_gene = 0.0
 
-        term_prior = torch.where(t_cand == t_pr.unsqueeze(1), b_prior_bonus, 0.0)
+        term_prior = torch.where(t_cand == t_pr.unsqueeze(1), torch.tensor(float(b_prior_bonus), dtype=torch.float64, device=dev), torch.tensor(0.0, dtype=torch.float64, device=dev))
         Lfg = torch.where(valid, base_fg + term_spatial + term_kde + term_gene + term_prior, torch.full_like(t_pp, -1e9))
         return np.zeros(n, dtype=np.float64), Lfg.cpu().numpy()

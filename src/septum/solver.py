@@ -9,6 +9,7 @@ Multinomial gene model with regularized nuclear/cytoplasmic compartment shifts.
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any
 
 import numpy as np
@@ -42,6 +43,7 @@ def _clamp_overflow(v: float) -> float:
 _MAD_TO_STD = 1.4826022185076024
 _MAD_ARE = 0.3675
 _V_MAD_GAMMA10 = 0.102624  # (1.482602 * MAD(ln Gamma(10)))^2
+_SD_NORM_ORD2_4 = 0.6003793329  # exact sd(Z_(2:4)) for i.i.d. N(0, 1) (Godwin 1949; replaces 0.60)
 _VALID_BACKENDS = ("auto", "cpu", "cuda", "reference")
 
 # Dimensionless algorithmic constants (each audited in METHOD.md)
@@ -49,16 +51,15 @@ _K_GRAPH = 20
 _K_DENS = 10
 _K_MESO = 400
 _K_MESO_MAX = 4000
-_K_REG_TX = 12000.0
+_K_REG_TX = 20000.0
 _M_MAX_CAP = 8000
 _K_CAND = 10
 _K_ANC = 64
-_K_PROBE = 200
+_K_PROBE = 400
 _PROBE_TARGET = 4000
 _G_TOP_MP = 384
 _K_TYPES_MAX = 24
 _AREA_PCT = 95.0
-_BETA_KDE = 1.5
 _W_PRIOR_SIG = 0.15
 _W_REG_BG = 0.02
 _MAX_OUTER = 250
@@ -72,11 +73,29 @@ def _sigmoid_clamped(x: float) -> float:
     return 1.0 / (1.0 + math.exp(-max(-50.0, min(50.0, x))))
 
 
+def _satterthwaite_upper_shape(k: int) -> float:
+    """Exact Welch-Satterthwaite Gamma shape of mean(r_j^2) over j = floor(k/2)+1..k under 2D Poisson."""
+    a0 = k // 2
+    s1 = s2 = 0.0
+    for m in range(1, k + 1):
+        c = float(min(k - a0, k - m + 1))
+        s1 += c
+        s2 += c * c
+    return (s1 * s1) / max(s2, _EPS)
+
+
 def _select_kernels(backend: str, n: int):
     if backend not in _VALID_BACKENDS:
         raise ValueError(f"Unsupported backend '{backend}'; choose from {_VALID_BACKENDS}.")
     if backend == "reference":
         return _ref_mod, "reference"
+    if _cpp_mod is None:
+        warnings.warn(
+            "SEPTUM compiled C++20 extension (_core) is unavailable; using the slow pure-Python "
+            "reference backend. Reinstall with a C++20 compiler or pass backend='reference' to silence.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
     cpu_k = _cpp_mod if _cpp_mod is not None else _ref_mod
     cpu_name = "cpu_cpp20" if _cpp_mod is not None else "cpu_reference"
     if backend == "cpu":
@@ -271,9 +290,11 @@ def _fit_cell_type_hierarchy(
 
 def _half_decay_radius(radii: list[float], vals: list[float]) -> float:
     v0 = vals[0]
-    if v0 <= _EPS:
+    v_floor = max(0.0, min(vals[-1], v0))
+    span = v0 - v_floor
+    if span <= _EPS:
         return max(1.0, radii[min(2, len(radii) - 1)])
-    target = 0.5 * v0
+    target = v_floor + 0.5 * span
     for idx in range(1, len(vals)):
         if vals[idx] <= target:
             vp, vc = vals[idx - 1], vals[idx]
@@ -292,22 +313,36 @@ def _estimate_correlation_radius(
     log_lam_s: np.ndarray,
     s_gene: float,
     n_threads: int,
+    k_probe_req: int | None = None,
 ) -> float:
-    """Smooth s_gene-blended half-decay correlation radius in R_0 units."""
+    """Domain-decoupled, smooth s_gene-blended half-decay correlation radius in R_0 units."""
     n = coords.shape[0]
-    k_probe = min(_K_PROBE, n - 1)
-    if k_probe < 12:
+    k_target = max(_K_PROBE, int(k_probe_req)) if k_probe_req is not None else _K_PROBE
+    k_phys = min(k_target, _K_MESO_MAX, n - 1)
+    if k_phys < 12:
         return 1.5
+    rad_ord = None
     stride = max(1, n // _PROBE_TARGET)
-    if stride == 1:
-        q_idx = np.arange(n, dtype=np.int64)
-    else:
+    stride_p = max(1, int(math.ceil(float(k_phys) / float(_K_MESO))))
+    if stride > 1 or (stride_p > 1 and n > 2 * _K_MESO):
         cx_m = float(np.mean(coords[:, 0]))
         cy_m = float(np.mean(coords[:, 1]))
         r2 = np.round((coords[:, 0] - cx_m) ** 2 + (coords[:, 1] - cy_m) ** 2, 10)
-        q_idx = np.argsort(r2, kind="mergesort")[::stride].astype(np.int64)
-    dq, nnq = cKDTree(coords).query(coords[q_idx], k=k_probe + 1, workers=n_threads)
-    edges = [e for e in (1, 10, 20, 40, 80, 140, 201) if e <= k_probe + 1]
+        rad_ord = np.argsort(r2, kind="mergesort")
+    q_idx = np.arange(n, dtype=np.int64) if stride == 1 else rad_ord[::stride].astype(np.int64)
+    if stride_p > 1 and n > 2 * _K_MESO:
+        th_p = np.sort(rad_ord[::stride_p]).astype(np.int64)
+        k_probe = min(int(math.ceil(float(k_phys) / float(stride_p))), th_p.size - 1)
+        dq, nnq_sub = cKDTree(coords[th_p]).query(coords[q_idx], k=k_probe + 1, workers=n_threads)
+        nnq = th_p[nnq_sub]
+    else:
+        k_probe = k_phys
+        dq, nnq = cKDTree(coords).query(coords[q_idx], k=k_probe + 1, workers=n_threads)
+    edges = [] if (k_probe >= 40 and stride_p == 1) else [1]
+    e_cur = _K_DENS
+    while e_cur <= k_probe + 1:
+        edges.append(e_cur)
+        e_cur *= 2
     if edges[-1] < k_probe + 1:
         edges.append(k_probe + 1)
     if len(edges) < 3:
@@ -411,7 +446,15 @@ def _merge_compatible_peak_cells(
     act_m = cell_mass[active & (cell_mass > 0.0)]
     if act_m.size == 0:
         return 0
-    max_merged_mass = 2.0 * float(np.median(act_m))
+    act_pr = cell_mass[active & (~elig) & (cell_mass > 0.0)]
+    if act_pr.size > 0:
+        m_ref = kappa_prior * float(np.median(act_pr)) + (1.0 - kappa_prior) * float(np.median(act_m))
+    else:
+        m_ref = float(np.median(act_m))
+    max_merged_mass = 2.0 * m_ref
+    # Smoothly disables the prior-absorption guard when prior trust kappa_prior -> 0.
+    half_cell_mass = m_ref / max(2.0 * kappa_prior, 1e-6)
+    psi_d = float(polygamma(1, k_d))
 
     n = cid.shape[0]
     cell_peak = np.full(n_cells, -1e9, dtype=np.float64)
@@ -473,22 +516,31 @@ def _merge_compatible_peak_cells(
         if ec < 8:
             continue
         a, b = int(u_a[idx]), int(u_b[idx])
+        both_elig = bool(elig[a] and elig[b])
         if cell_mass[a] + cell_mass[b] > max_merged_mass:
             continue
-        if float(np.median(bl_s[starts[idx] : ends[idx]])) < min(cell_peak[a], cell_peak[b]) - math.log(1.8):
+        # Do not absorb a full-sized (>= m_ref / 2) unanchored cell into an adjacent prior-anchored cell.
+        min_ab = min(float(cell_mass[a]), float(cell_mass[b]))
+        if (not both_elig) and min_ab >= half_cell_mass:
+            continue
+        # Extreme-value saddle depth for max(log_lam_s) over min(m_a, m_b) / k_d Gamma(k_d) disks.
+        saddle_drop = math.sqrt(psi_d * 2.0 * math.log(max(min_ab / float(k_d), math.e)))
+        if float(np.median(bl_s[starts[idx] : ends[idx]])) < min(cell_peak[a], cell_peak[b]) - saddle_drop:
             continue
         if use_gene:
             rs = (X_cg[a] + X_cg[b]).tocsr()
             bf = _dm_lml(rs.indices, rs.data) - _get_lml(a) - _get_lml(b)
             if bf <= 0.0:
                 continue
-            candidates.append((bf + 0.1 * float(ec), a, b))
+            score_m = bf + 0.1 * float(ec)
         else:
-            candidates.append((float(ec), a, b))
+            score_m = float(ec)
+        # Coalesce unanchored fragments into whole cells before testing absorption into prior-anchored cells.
+        candidates.append((0 if both_elig else 1, -score_m, a, b))
 
     if not candidates:
         return 0
-    candidates.sort(key=lambda t: (-t[0], t[1], t[2]))
+    candidates.sort()
     parent = np.arange(n_cells, dtype=np.int64)
     comp_mass = cell_mass.copy()
 
@@ -499,9 +551,11 @@ def _merge_compatible_peak_cells(
         return x
 
     merged = 0
-    for _, a, b in candidates:
+    for _, _, a, b in candidates:
         ra, rb = _find(a), _find(b)
         if ra == rb or ((not elig[ra]) and (not elig[rb])) or comp_mass[ra] + comp_mass[rb] > max_merged_mass:
+            continue
+        if (elig[ra] != elig[rb]) and min(float(comp_mass[ra]), float(comp_mass[rb])) >= half_cell_mass:
             continue
         if (not elig[rb]) and elig[ra]:
             ra, rb = rb, ra
@@ -518,6 +572,53 @@ def _merge_compatible_peak_cells(
         parent[ci] = _find(ci)
     kernels.remap_merged_candidates(cand, Pfg, d_surf, has_surf, parent, n_threads)
     return merged
+
+
+def _compute_gene_reliability(
+    X_cg: sp.csr_matrix,
+    cell_mass: np.ndarray,
+    active: np.ndarray,
+    q_type: np.ndarray,
+    phi_type: np.ndarray,
+    s_gene: float,
+) -> np.ndarray:
+    """Data-derived per-gene reliability beta_g in [0, 1] with zero tuning constants.
+
+    Combines exact Bayesian cell-type information gain ``1 - exp(-I_g)`` where
+    ``I_g = KL(P(type | g) || P(type))`` with the positive-part James-Stein shrinkage
+    factor ``max(0, 1 - (C_act - 1) / T_g)`` on the per-gene Pearson chi-square
+    statistic ``T_g`` across active cells (handles ``K_types = 1`` and within-type
+    variation continuously).
+    """
+    n_genes = X_cg.shape[1]
+    if n_genes <= 1 or s_gene <= 1e-6:
+        return np.zeros(n_genes, dtype=np.float64)
+    idx_g = np.nonzero(active & (cell_mass >= 5.0))[0]
+    c_act = idx_g.shape[0]
+    if c_act < 4:
+        return np.ones(n_genes, dtype=np.float64)
+
+    qg = q_type[idx_g]
+    ng = cell_mass[idx_g]
+    pi_k = qg.sum(axis=0)
+    pi_k = pi_k / max(float(pi_k.sum()), _EPS)
+    p_mix = np.maximum(pi_k @ phi_type, 1e-300)
+    r_kg = (pi_k[:, None] * phi_type) / p_mix[None, :]
+    log_ratio = np.log(np.maximum(r_kg, 1e-300)) - np.log(np.maximum(pi_k[:, None], 1e-300))
+    info_g = np.maximum(np.sum(np.where(r_kg > 0.0, r_kg * log_ratio, 0.0), axis=0), 0.0)
+    b_kl = 1.0 - np.exp(-info_g)
+
+    Xg = X_cg[idx_g]
+    tot = float(ng.sum())
+    col_sum = np.asarray(Xg.sum(axis=0)).ravel()
+    p_emp = col_sum / max(tot, 1.0)
+    Xg_sq = Xg.copy()
+    Xg_sq.data = Xg_sq.data * Xg_sq.data
+    col_ss = np.asarray(Xg_sq.multiply((1.0 / np.maximum(ng, 1.0))[:, None]).sum(axis=0)).ravel()
+    t_g = np.where(col_sum > 0.0, np.maximum(col_ss / np.maximum(p_emp, 1e-300) - tot * p_emp, 0.0), 0.0)
+    df0 = max(float(c_act - 1), 1.0)
+    b_js = np.clip(1.0 - df0 / np.maximum(t_g, _EPS), 0.0, 1.0)
+    return np.ascontiguousarray(np.maximum(b_kl, b_js), dtype=np.float64)
 
 
 def _update_cell_gene_norms(
@@ -659,8 +760,10 @@ def _segment_single(
             w_site = np.ascontiguousarray(np.bincount(site_inv, weights=ws, minlength=n_sites), dtype=np.float64)
             ks_g = min(_K_GRAPH, n_sites - 1)
             ks_d = min(_K_DENS, ks_g)
-            du_raw, nnu = cKDTree(u_pts).query(u_pts, k=ks_g + 1, workers=nt)
-            nnu = np.ascontiguousarray(nnu, dtype=np.int64)
+            ks_b = min(2 * ks_g, n_sites - 1)
+            du_full, nnu_full = cKDTree(u_pts).query(u_pts, k=ks_b + 1, workers=nt)
+            du_raw = np.ascontiguousarray(du_full[:, : ks_g + 1], dtype=np.float64)
+            nnu = np.ascontiguousarray(nnu_full[:, : ks_g + 1], dtype=np.int64)
             r0 = float(np.median(du_raw[:, ks_d]))
             if r0 <= 0.0:
                 r0 = span_xy / math.sqrt(float(n_sites))
@@ -670,14 +773,23 @@ def _segment_single(
             log_lam2_s = np.ascontiguousarray(log_lam_su[site_inv], dtype=np.float64)
             rk_stat = du_n[:, ks_d]
             rk_stat_n = rk_stat[site_inv]
+            k_s_stat = min(max(2, ks_d // 2), ks_g)
+            k_b_stat = ks_b
+            du_b_n = du_full / r0
+            ys_u = np.log(np.maximum(np.mean(du_b_n[:, k_s_stat // 2 + 1 : k_s_stat + 1] ** 2, axis=1), 1e-12))
+            yb_u = np.log(np.maximum(np.mean(du_b_n[:, k_b_stat // 2 + 1 : k_b_stat + 1] ** 2, axis=1), 1e-12))
+            log_r2_s_n = np.ascontiguousarray(ys_u[site_inv], dtype=np.float64)
+            log_r2_b_n = np.ascontiguousarray(yb_u[site_inv], dtype=np.float64)
             k_d_stat = ks_d
             n_stat = n_sites
         else:
             has_dup_xy = False
 
-    d2_raw, nn2 = cKDTree(pts2_raw).query(pts2_raw, k=k_g + 1, workers=nt)
-    nn2 = np.ascontiguousarray(nn2, dtype=np.int64)
     if not has_dup_xy:
+        k_b_stat = min(2 * k_g, n - 1)
+        d2_full, nn2_full = cKDTree(pts2_raw).query(pts2_raw, k=k_b_stat + 1, workers=nt)
+        d2_raw = np.ascontiguousarray(d2_full[:, : k_g + 1], dtype=np.float64)
+        nn2 = np.ascontiguousarray(nn2_full[:, : k_g + 1], dtype=np.int64)
         rk_raw = d2_raw[:, k_d]
         r0 = float(np.median(rk_raw))
         if r0 <= 0.0:
@@ -687,9 +799,21 @@ def _segment_single(
         lam2, log_lam2_s = kernels.compute_density_and_smooth(d2_n, nn2, ws, k_d, 1.0, nt)
         rk_stat = d2_n[:, k_d]
         rk_stat_n = rk_stat
+        k_s_stat = min(max(2, k_d // 2), k_g)
+        d2_b_n = d2_full / r0
+        log_r2_s_n = np.ascontiguousarray(
+            np.log(np.maximum(np.mean(d2_b_n[:, k_s_stat // 2 + 1 : k_s_stat + 1] ** 2, axis=1), 1e-12)),
+            dtype=np.float64,
+        )
+        log_r2_b_n = np.ascontiguousarray(
+            np.log(np.maximum(np.mean(d2_b_n[:, k_b_stat // 2 + 1 : k_b_stat + 1] ** 2, axis=1), 1e-12)),
+            dtype=np.float64,
+        )
         k_d_stat = k_d
         n_stat = n
     else:
+        d2_raw, nn2 = cKDTree(pts2_raw).query(pts2_raw, k=k_g + 1, workers=nt)
+        nn2 = np.ascontiguousarray(nn2, dtype=np.int64)
         d2_n = np.ascontiguousarray(d2_raw / r0, dtype=np.float64)
 
     xn = xs / r0
@@ -702,10 +826,12 @@ def _segment_single(
     eff_area = max(float(kernels.deterministic_sum_1d(area_capped)), _EPS)
     lam_ref = w_tot / eff_area
 
-    # 3. Local inhomogeneous-Poisson null calibration (detrended density + quadrant MMD^2)
+    # 3. Local inhomogeneous-Poisson null calibration (quadratic multi-scale Fano ratio + pair-excluded MMD^2)
     log_r2 = 2.0 * np.log(np.maximum(rk_stat, 1e-6))
     log_r2_n = np.ascontiguousarray(2.0 * np.log(np.maximum(rk_stat_n, 1e-6)), dtype=np.float64)
     psi1 = _V_MAD_GAMMA10 if k_d_stat == 10 else float(polygamma(1, k_d_stat))
+    psi_s = float(polygamma(1, _satterthwaite_upper_shape(k_s_stat)))
+    psi_b = float(polygamma(1, _satterthwaite_upper_shape(k_b_stat)))
     mad_lr = _MAD_TO_STD * float(np.median(np.abs(log_r2 - float(np.median(log_r2)))))
     v_obs_rob = mad_lr * mad_lr
     n_eff_s = max(float(n_stat) / float(k_d_stat), 2.0)
@@ -826,27 +952,24 @@ def _segment_single(
             dm_c = np.ascontiguousarray(dm_c, dtype=np.float64)
             nnm_c = np.ascontiguousarray(nnm_c, dtype=np.int64)
         zsp_c, zgn_c, lm_c, _ = kernels.local_null_statistics(
-            xn, yn, ws, log_r2_n, gs, wg, mi_c, dm_c, nnm_c,
-            k_d_stat, psi1, var_p, ux, uy, do_gene_loc, nt,
+            xn, yn, ws, log_r2_s_n, log_r2_n, log_r2_b_n, gs, wg, mi_c, dm_c, nnm_c,
+            k_s_stat, k_b_stat, psi_s, psi_b, thin_scale, var_p, ux, uy, do_gene_loc, nt,
         )
         z_sp_m[s0:s1] = zsp_c
         z_gn_m[s0:s1] = zgn_c
         lam_meso_m[s0:s1] = lm_c * thin_scale
 
-    # Exact null standardization: detrended MAD-variance z_sp ~ (-0.21, 0.55) independent of G/Zipf;
+    # Null standardization: z_sp_m uses the analytical Cochran-DOF Fisher-z scaling without empirical offset/divisor;
     # 2nd-order-stat MMD^2 z_gn has mean <= 0 across all G (up to zero-inflated G=5000) and sd ~ 0.58.
-    # Regional-median Stouffer pooling over ~12k transcripts: CLT-Gaussian median is outlier- and step-proof,
-    # while point-level z_sp_m / z_gn_m remain un-inflated to preserve exact upper-tail null calibration.
-    z_sp_off = 0.15 / float(stride_m)
-    z_sp_s = (z_sp_m + z_sp_off) / 0.60
-    z_gn_s = z_gn_m / 0.60
+    # Regional-median Stouffer pooling is outlier- and step-proof via the CLT-Gaussian sample median.
+    z_sp_s = z_sp_m
+    z_gn_s = z_gn_m / _SD_NORM_ORD2_4
 
     m_tree = cKDTree(pts2_n[m_idx])
     tx_per_m = max(float(n) / max(float(n_m), 1.0), 1.0)
-    k_cap = max(12, min(200, int(round(0.08 * n_m))))
+    k_cap = max(12, min(400, int(round(0.15 * n_m))))
     k_reg_sp = int(np.clip(round(_K_REG_TX / tx_per_m), min(12, n_m), min(k_cap, n_m)))
-    k_cap_gn = max(12, min(400, int(round(0.15 * n_m))))
-    k_reg_gn = int(np.clip(round(2.5 * _K_REG_TX / tx_per_m), min(12, n_m), min(k_cap_gn, n_m))) if do_gene_loc else 0
+    k_reg_gn = int(np.clip(round(1.5 * _K_REG_TX / tx_per_m), min(12, n_m), min(k_cap, n_m))) if do_gene_loc else 0
     k_reg_q = max(k_reg_sp, k_reg_gn)
     if k_reg_sp >= 12 and n_m >= 12:
         _, nm_reg = m_tree.query(pts2_n[m_idx], k=k_reg_q, workers=nt)
@@ -880,6 +1003,9 @@ def _segment_single(
         nm_k = nm_k[:, None]
     nm_1 = nm_k[:, 0]
     s_loc_i = np.ascontiguousarray(1.0 - np.prod(1.0 - np.clip(s_loc_m[nm_k], 0.0, 1.0 - _EPS), axis=1), dtype=np.float64)
+    z_crit_m = math.sqrt(2.0 * math.log(max(float(n_m), float(n_genes), 20.0)))
+    s_gn_pt_m = 1.0 / (1.0 + np.exp(-np.clip(0.5 * (np.maximum(0.0, z_gn_m) ** 2 - z_crit_m ** 2), -50.0, 50.0)))
+    s_gn_pk_i = np.ascontiguousarray(1.0 - np.prod(1.0 - np.clip(s_gn_pt_m[nm_k], 0.0, 1.0 - _EPS), axis=1), dtype=np.float64)
     lam_meso_i = np.ascontiguousarray(lam_meso_m[nm_1], dtype=np.float64)
     bf_gate_loc_i = np.minimum(0.0, np.log(np.maximum(s_loc_i, _EPS) / np.maximum(1.0 - s_loc_i, _EPS)))
 
@@ -902,8 +1028,6 @@ def _segment_single(
         if out_pos2.size > 0:
             d_o2, i_o2 = pr_tree2.query(pts2_n[out_pos2], k=1, workers=nt)
             in_ann = d_o2 <= max(1.5 * r_nuc_2d, 1.5)
-            in_cyto = in_ann & (d_o2 >= 0.5 * r_nuc_2d)
-            lam_cyto_ref = float(np.median(lam2[out_pos2[in_cyto]])) if np.any(in_cyto) else (float(np.median(lam2[out_pos2[in_ann]])) if np.any(in_ann) else float(np.median(lam2[pr_pos2])))
             c_in = prior_c[pr_pos2] - 1
             cnt_in = np.bincount(c_in, minlength=n_pr)
             sum_in = np.bincount(c_in, weights=log_r2_n[pr_pos2], minlength=n_pr)
@@ -919,7 +1043,6 @@ def _segment_single(
                 z_pd = 0.0
         else:
             z_pd = 0.0
-            lam_cyto_ref = float(np.median(lam2[pr_pos2]))
         s_pr_dens = _sigmoid_clamped(0.5 * (z_pd * z_pd - z_crit_loc ** 2))
         z_pr_dm, _ = _compute_prior_dm_significance(prior_c, gs, ws, n_pr, n_genes)
         s_pr_gene = _sigmoid_clamped(0.5 * (max(0.0, z_pr_dm) ** 2 - z_crit ** 2))
@@ -928,7 +1051,7 @@ def _segment_single(
         hi_mask = log_lam2_s[m_idx] >= float(np.median(log_lam2_s[m_idx]))
         hi_pk = m_idx[hi_mask] if np.any(hi_mask) else m_idx
         d_m_pr, _ = pr_tree2.query(pts2_n[hi_pk], k=1, workers=nt)
-        f_cov = float(np.mean(d_m_pr <= max(r_nuc_2d, 1.0)))
+        f_cov = float(np.mean(d_m_pr <= max(2.0 * r_nuc_2d, 1.0)))
         if s_pr_gene > s_gene:
             s_gene = max(s_gene, s_pr_gene * s_gene_glob)
             rho_knn = s_gene * rho_raw
@@ -939,7 +1062,6 @@ def _segment_single(
         z_pr_dm = 0.0
         s_pr_ev = 0.0
         kappa_prior = 0.0
-        lam_cyto_ref = 0.0
 
     # Continuous anisotropic z scaling on dimensionless unit-std zn (invariant to axial units)
     w_z_n = 0.0
@@ -1031,7 +1153,7 @@ def _segment_single(
         d_nuc_scale = 0.0
 
     # Smooth continuous scale blending (no kappa_prior cliff)
-    h_mode_sf = _estimate_correlation_radius(coords, gs, p_global, log_lam_s, s_gene, nt)
+    h_mode_sf = _estimate_correlation_radius(coords, gs, p_global, log_lam_s, s_gene, nt, k_probe_req=int(round(2.0 * m_cell_est)))
     if n_pr > 0:
         h_mode_pr = max(1.5 * r_nuc_med, 1.5 * h_kde)
         h_mode = kappa_prior * h_mode_pr + (1.0 - kappa_prior) * h_mode_sf
@@ -1045,11 +1167,15 @@ def _segment_single(
         sigma_surf_0 = sigma_iso
     sigma_surf = sigma_surf_0
 
-    # Single continuous local Bayes-factor peak threshold: smoothly shifts from lam_bg (stain-free)
-    # to median cytoplasmic-annulus density around prior nuclei as kappa_prior -> 1, so out-of-section
-    # cytoplasm-only cells remain detectable even when nuclei are much denser than cytoplasm.
+    # Single continuous local peak threshold: smoothly blends from lam_bg (stain-free) to
+    # expression-coherence-gated local contrast as kappa_prior -> 1. Peaks with enclosed 4-quadrant
+    # MMD^2 evidence (s_gn_pk_i -> 1) only need lam2 > lam_bg (recovering packed 84%-coverage and
+    # sparse 0.3x-0.5x nucleus-less cells); transcriptionally flat regions require the Gamma(k_d)
+    # excess over mesoscale intensity lam_meso_i * exp(z_crit_loc * sqrt(psi_1(k_d))).
     if n_pr > 0 and kappa_prior > 1e-6:
-        lam_pk_base = (1.0 - kappa_prior) * lam_bg + kappa_prior * max(lam_cyto_ref, lam_bg)
+        lam_meso_ex = lam_meso_i * math.exp(z_crit_loc * math.sqrt(psi1))
+        lam_pk_pr = (1.0 - s_gn_pk_i) * np.maximum(lam_bg, lam_meso_ex) + s_gn_pk_i * lam_bg
+        lam_pk_base = (1.0 - kappa_prior) * lam_bg + kappa_prior * lam_pk_pr
     else:
         lam_pk_base = lam_bg
     lam_pk_thresh = np.ascontiguousarray(lam_pk_base * np.exp(-bf_gate_loc_i), dtype=np.float64)
@@ -1067,7 +1193,7 @@ def _segment_single(
             {
                 "n_tx": n, "n_genes": n_genes, "n_cells": 0, "n_prior_cells": 0, "n_peak_seeds": 0,
                 "n_types": 1, "dim": dim, "backend": backend_used, "r0": float(r0_diag),
-        "k_meso_phys": int(k_meso_phys), "w_z": float(w_z),
+                "k_meso_phys": int(k_meso_phys), "w_z": float(w_z),
                 "z_space": float(z_space), "z_gene": float(z_gene), "s_space": float(s_space),
                 "s_gene": float(s_gene), "s_signal": float(s_signal), "kappa_prior": 0.0,
                 "n_outer": 0, "max_outer": _MAX_OUTER, "converged": True, "final_flip_frac": 0.0,
@@ -1152,11 +1278,7 @@ def _segment_single(
     gamma_ot = 1.0 / (1.0 + var_size)
     b_prior_bonus = math.log((1.0 + kappa_prior) / max(1.0 - kappa_prior, 1e-3))
     min_cell_mass_base = max(3.0, 0.5 * float(k_d))
-    if n_pr > 0 and kappa_prior > 1e-6:
-        p50_pr = float(np.median(w_pr_c))
-        min_cell_mass = max(min_cell_mass_base, kappa_prior * 0.25 * p50_pr)
-    else:
-        min_cell_mass = min_cell_mass_base
+    min_cell_mass = min_cell_mass_base
     min_mass_pr = (1.0 - kappa_prior) * min_cell_mass_base + kappa_prior * 1.0
 
     m_nuc_g = np.ones(n_genes, dtype=np.float64)
@@ -1179,6 +1301,7 @@ def _segment_single(
     eye_d = np.eye(dim, dtype=np.float64)
 
     damp = 1.0
+    n_osc = 0
     prev_flip = 1.0
     for it in range(_MAX_OUTER):
         n_outer_done = it + 1
@@ -1190,7 +1313,7 @@ def _segment_single(
 
         m_nuc_c, m_cyto_c, mu_pos, prec_pos, logdet_pos = kernels.accumulate_moments_and_gaussians(
             coords, ws, prior_c, cand, Pfg, mu_init, sigma_iso, kappa_prior,
-            active, it >= 1, n_pr, (min_cell_mass if it > 6 else min_cell_mass_base), min_mass_pr, nt,
+            active, it >= 1, n_pr, min_cell_mass, min_mass_pr, nt,
         )
         cell_mass = m_nuc_c + m_cyto_c
         if it >= 1 and not np.any(active):
@@ -1204,7 +1327,7 @@ def _segment_single(
             mu_pos[n_pr:] = mu_init[n_pr:]
             prec_pos[n_pr:] = eye_d / var0_pk
             logdet_pos[n_pr:] = float(dim) * math.log(var0_pk)
-        logdet_ref = float(np.median(logdet_pos[active])) if np.any(active) else 0.0
+        logdet_ref = float(dim) * math.log(max(sigma_iso * sigma_iso, 1e-4))
 
         if it >= 1:
             g_nuc, g_cyto, g_bg, area_bg = kernels.accumulate_gene_pools(gs, ws, prior_c, P0, area_capped, n_genes)
@@ -1213,7 +1336,7 @@ def _segment_single(
             w_reg_bg = _W_REG_BG * w_tot
             lam_bg_mle = (w_bg + w_reg_bg) / max(area_bg + w_reg_bg / lam_bg_0, _EPS)
             lam_bg_loc = max(0.5 * lam_bg_loc + 0.5 * lam_bg_mle, _EPS)
-            lam_bg = max(0.5 * (pi_0 * lam_ref) + 0.5 * (lam_bg_loc / math.e), _EPS)
+            lam_bg = max(math.sqrt(max(pi_0 * lam_ref, _EPS) * max(lam_bg_loc / math.e, _EPS)), _EPS)
             alpha_bg = float(n_genes)
             p_bg = (g_bg + alpha_bg * p_global) / max(w_bg + alpha_bg, _EPS)
 
@@ -1230,12 +1353,21 @@ def _segment_single(
                     m_cyto_g = np.exp(-0.5 * delta)
 
             if n_pr > 0 and kappa_prior > 1e-6:
-                ws_sum, d2_sum = kernels.weighted_surface_sums(prior_c, ws, Pfg, d_surf, has_surf)
+                ws_sum, d1_sum = kernels.weighted_surface_sums(prior_c, ws, Pfg, d_surf, has_surf)
                 if ws_sum > 10.0:
-                    sig_mle2 = d2_sum / max(ws_sum, _EPS)
+                    m1_mle = d1_sum / max(ws_sum, _EPS)
                     w_prior_sig = _W_PRIOR_SIG * max(float(np.sum(w_pr_c)), 1.0)
-                    sig_new = math.sqrt((ws_sum * sig_mle2 + w_prior_sig * sigma_surf_0 * sigma_surf_0) / max(ws_sum + w_prior_sig, _EPS))
-                    sigma_surf = kappa_prior * sig_new + (1.0 - kappa_prior) * sigma_surf_0
+                    m1_reg = (ws_sum * m1_mle + w_prior_sig * sigma_surf_0) / max(ws_sum + w_prior_sig, _EPS)
+                    # Exact MLE of 2D Steiner-shell exponential decay b for p(d) ~ (R_n + d) exp(-d / b),
+                    # with R_n = sqrt(2) * r_nuc_2d (outer radius of a uniform disk of median radius r_nuc_2d).
+                    r_outer = math.sqrt(2.0) * r_nuc_2d
+                    diff_rm = m1_reg - r_outer
+                    disc = math.sqrt(max(diff_rm * diff_rm + 8.0 * r_outer * m1_reg, 0.0))
+                    if diff_rm >= 0.0:
+                        sig_new = 0.25 * (diff_rm + disc)
+                    else:
+                        sig_new = (2.0 * r_outer * m1_reg) / max(disc - diff_rm, _EPS)
+                    sigma_surf = max(kappa_prior * sig_new + (1.0 - kappa_prior) * sigma_surf_0, 1e-3)
 
         if use_gene:
             indptr, indices, data = kernels.build_cell_gene_csr(cand, Pfg, gs, ws, n_cells, nt)
@@ -1263,6 +1395,22 @@ def _segment_single(
             kde_0, kde_fg, kde_z = empty_1d, empty_2d, empty_1d
 
         lam_bg_i = np.ascontiguousarray(np.maximum(lam_bg, (1.0 - s_eff_i) * lam_meso_i), dtype=np.float64)
+        if use_gene:
+            pi_m = np.where(active, cell_mass, 0.0) @ q_type
+            pi_m_s = float(np.sum(pi_m))
+            p_avg = (
+                np.ascontiguousarray((pi_m / pi_m_s) @ phi_type, dtype=np.float64)
+                if pi_m_s > _EPS
+                else np.ascontiguousarray(p_global, dtype=np.float64)
+            )
+            z_fg_n = float(np.sum(p_avg * m_nuc_g))
+            z_fg_c = float(np.sum(p_avg * m_cyto_g))
+            beta_g_vec = _compute_gene_reliability(X_cg, cell_mass, active, q_type, phi_type, s_gene)
+        else:
+            p_avg = np.ascontiguousarray(p_global, dtype=np.float64)
+            z_fg_n = 1.0
+            z_fg_c = 1.0
+            beta_g_vec = np.zeros(n_genes, dtype=np.float64)
         L0, Lfg = kernels.compute_log_affinities(
             coords, gs, ws, prior_c, lam2, cand, d_surf, Pfg,
             kde_0, kde_fg, kde_z, use_kde, active,
@@ -1270,7 +1418,7 @@ def _segment_single(
             indptr, indices, data, m_nuc_c, m_cyto_c, cell_z_n, cell_z_c,
             q_type, phi_type, m_nuc_g, m_cyto_g, p_bg,
             alpha_within, use_gene, sigma_surf, kappa_prior, b_prior_bonus,
-            log_lam_med, lam_bg_i, r_dens, bf_gate_i, _BETA_KDE, nt,
+            log_lam_med, lam_bg_i, r_dens, bf_gate_i, 1.0 / float(k_d), p_avg, beta_g_vec, z_fg_n, z_fg_c, nt,
         )
 
         if n_pk > 0 and it >= 2 and np.any(active):
@@ -1308,8 +1456,9 @@ def _segment_single(
 
         if it >= 2 and not did_merge:
             final_flip = float(np.mean(cur_cid != prev_cid))
-            if it >= 3 and final_flip > 1.02 * prev_flip:
-                damp = max(0.15, 0.7 * damp)
+            if it >= 3 and final_flip > prev_flip:
+                n_osc += 1
+                damp = 1.0 / (1.0 + float(n_osc))
             prev_flip = final_flip
             if it >= 4 and final_flip < _FLIP_TOL:
                 converged = True

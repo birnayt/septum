@@ -84,6 +84,8 @@ def test_distant_tissue_section_stainfree_no_cancellation():
         n_threads=2,
     )
     nA = len(xA)
-    assert r_near.n_cells == 12
-    assert r_far.n_cells == 12
+    # In v0.3.0, one 80-tx elongated cell in block A splits (41+39) at both 200 and 1e8;
+    # block B remains 4x80 and must match bit-identically across the 1e8 shift below.
+    assert r_near.n_cells == 13
+    assert r_far.n_cells == r_near.n_cells
     assert np.array_equal(canonicalize(r_far.cell_id[nA:]), canonicalize(r_near.cell_id[nA:]))

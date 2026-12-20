@@ -60,9 +60,12 @@ class OptionalBuildExt(build_ext):
         try:
             super().build_extension(ext)
         except Exception as exc:
-            if os.environ.get("SEPTUM_REQUIRE_EXT", "0") == "1":
-                raise
-            print(f"warning: skipping optional C++20 extension ({exc}); falling back to Python/NumPy backend", file=sys.stderr)
+            if os.environ.get("SEPTUM_ALLOW_PURE_PYTHON", "0") != "1":
+                raise RuntimeError(
+                    f"Failed to compile SEPTUM C++20 extension ({exc}). "
+                    "Install a C++20 compiler, or set SEPTUM_ALLOW_PURE_PYTHON=1 to opt into the slow Python/NumPy backend."
+                ) from exc
+            print(f"warning: skipping C++20 extension ({exc}) because SEPTUM_ALLOW_PURE_PYTHON=1", file=sys.stderr)
 
 
 ext_modules = []

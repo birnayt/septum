@@ -760,7 +760,11 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
     const ArrF64& lam_bg_arr,
     double r_dens,
     const ArrF64& bf_gate_arr,
-    double beta_kde,
+    double kde_smooth,
+    const ArrF64& pavg_arr,
+    const ArrF64& beta_g_arr,
+    double z_fg_n,
+    double z_fg_c,
     int n_threads
 ) {
     const int64_t n = cand_arr.shape(0);
@@ -796,13 +800,15 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
     const double* mnuc_g = mnuc_g_arr.data();
     const double* mcyto_g = mcyto_g_arr.data();
     const double* pbg = pbg_arr.data();
+    const double* pavg = pavg_arr.data();
+    const double* beta_g = beta_g_arr.data();
 
     py::array_t<double> L0_arr(n);
     py::array_t<double> Lfg_arr({n, k_cand});
     double* L0 = L0_arr.mutable_data();
     double* Lfg = Lfg_arr.mutable_data();
 
-    const double inv_2sig2 = 0.5 / std::max(sigma_surf * sigma_surf, 1e-8);
+    const double inv_sig = 1.0 / std::max(sigma_surf, 1e-4);
     const double* lam_bg_vec = lam_bg_arr.data();
     const double* bf_gate_vec = bf_gate_arr.data();
     const double w_surf = kappa_prior;
@@ -825,7 +831,17 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
             const double base_fg = (log_lam_hat - std::log(std::max(lam_bg_vec[i], kEps))) + bf_gate_vec[i];
 
             const double kz = use_kde ? std::max(kdez[i], kEps) : 1.0;
-            const double q0 = use_kde ? (kde0[i] / kz) : 0.0;
+            const double alp_kde = kde_smooth * kz;
+            double kdefg_max = use_kde ? kde0[i] : 0.0;
+            if (use_kde) {
+                const int64_t cb0 = i * k_cand;
+                for (int64_t s0 = 0; s0 < k_cand; ++s0) {
+                    const int32_t c0 = cand[cb0 + s0];
+                    if (c0 > 0 && active[c0 - 1] && kdefg[cb0 + s0] > kdefg_max) {
+                        kdefg_max = kdefg[cb0 + s0];
+                    }
+                }
+            }
             L0[i] = 0.0;
 
             const double xi0 = coords[i * dim + 0];
@@ -834,6 +850,11 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
             const double m_ng = mnuc_g[gi];
             const double m_cg = mcyto_g[gi];
             const double m_comp_g = is_nuc ? m_ng : m_cg;
+            const double z_fg_comp = is_nuc ? z_fg_n : z_fg_c;
+            const double log_pavg_c = use_gene
+                ? std::log(std::max((pavg[gi] * m_comp_g) / std::max(z_fg_comp, kEps), kEps))
+                : 0.0;
+            const double bg_gi = use_gene ? beta_g[gi] : 0.0;
 
             const int64_t cb = i * k_cand;
             for (int64_t s = 0; s < k_cand; ++s) {
@@ -860,11 +881,14 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
                 double term_spatial = term_mah;
                 if (w_surf > 1e-6 && ds[cb + s] < 1e8) {
                     const double dsv = ds[cb + s];
-                    const double term_surf = -dsv * dsv * inv_2sig2;
+                    // Mean-centered exponential shell log-density: E_Exp(b)[1 - d / b] = 0.
+                    const double term_surf = 1.0 - dsv * inv_sig;
                     term_spatial = w_surf * term_surf + (1.0 - w_surf) * term_mah;
                 }
 
-                const double term_kde = use_kde ? (beta_kde * ((kdefg[cb + s] / kz) - q0)) : 0.0;
+                const double term_kde = use_kde
+                    ? std::log((kdefg[cb + s] + alp_kde) / (kdefg_max + alp_kde))
+                    : 0.0;
 
                 double term_gene = 0.0;
                 if (use_gene) {
@@ -882,7 +906,7 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
                     const double theta_cg = (n_cg_loo + alpha_within * mu_cg) / std::max(denom_cg, kEps);
                     const double z_norm = is_nuc ? cell_zn[ci] : cell_zc[ci];
                     const double p_cg = (theta_cg * m_comp_g) / std::max(z_norm, kEps);
-                    term_gene = wi * (std::log(std::max(p_cg, kEps)) - log_pbg);
+                    term_gene = wi * ((log_pavg_c - log_pbg) + bg_gi * (std::log(std::max(p_cg, kEps)) - log_pavg_c));
                 }
 
                 const double term_prior = (pi == c) ? b_prior_bonus : 0.0;
@@ -1394,7 +1418,7 @@ build_cell_gene_csr(
     return {indptr_arr, indices_arr, data_arr};
 }
 
-// 15. Weighted surface squared-distance sums (deterministic sequential).
+// 15. Weighted surface distance sums (deterministic sequential).
 std::pair<double, double> weighted_surface_sums(
     const ArrI32& prior_arr,
     const ArrF64& w_arr,
@@ -1423,7 +1447,7 @@ std::pair<double, double> weighted_surface_sums(
                 const double wp = wi * p;
                 const double d = ds[cb + s];
                 ws_sum += wp;
-                d2_sum += wp * d * d;
+                d2_sum += wp * d;
             }
         }
     }
@@ -1550,27 +1574,69 @@ bool has_openmp() {
 }
 
 
+// Deterministic 6x6 symmetric positive-definite Cholesky solve (A * x = b).
+// Returns false if pivot is non-positive.
+inline bool solve_spd_6x6(const double A[6][6], const double b[6], double x[6]) {
+    double L[6][6];
+    for (int i = 0; i < 6; ++i) {
+        for (int j = 0; j < 6; ++j) L[i][j] = 0.0;
+    }
+    for (int i = 0; i < 6; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            double s = A[i][j];
+            for (int k = 0; k < j; ++k) s -= L[i][k] * L[j][k];
+            if (i == j) {
+                if (s <= 1e-30) return false;
+                L[i][j] = std::sqrt(s);
+            } else {
+                L[i][j] = s / L[j][j];
+            }
+        }
+    }
+    double y[6];
+    for (int i = 0; i < 6; ++i) {
+        double s = b[i];
+        for (int k = 0; k < i; ++k) s -= L[i][k] * y[k];
+        y[i] = s / L[i][i];
+    }
+    for (int i = 5; i >= 0; --i) {
+        double s = y[i];
+        for (int k = i + 1; k < 6; ++k) s -= L[k][i] * x[k];
+        x[i] = s / L[i][i];
+    }
+    return true;
+}
+
 // 19. Local inhomogeneous-Poisson null statistics on candidate density maxima.
-// Computes, for each maximum m using its k2-NN ball:
-//   - z_sp_eff[m]: isotropy-weighted linearly-detrended MAD-variance z-score of Y = 2 ln r_{k1}
-//   - z_iso_gn[m]: second-smallest angular-quadrant unbiased two-sample MMD^2 z-score (core vs ring)
+// Computes, for each maximum m using its k2-NN ball (effective unthinned size k_eff = k2 * thin_scale):
+//   - z_sp_eff[m]: isotropy-weighted quadratic-detrended log Fano-ratio z-score ln(F_big / F_small),
+//     where F_k = Var(resid(2 ln r_k)) / psi_1(k). Uses the SO(2)-isometric quadratic basis
+//     [1, ux, uy, ux^2, sqrt(2)*ux*uy, uy^2] so smooth linear/curved density trends and sub-cell
+//     compound-Poisson optical re-detection clusters (for which F_big <= F_small) both stay <= 0,
+//     while genuine multi-transcript cellular clustering (F_big > F_small) scores strongly positive.
+//   - z_iso_gn[m]: second-smallest PCA-aligned angular-quadrant unbiased two-sample MMD^2 z-score
+//     (core vs ring), summing strictly over beyond-overlap pairs (d_ab >= 0.5 * r_loc) to remain
+//     unbiased under sub-cell optical re-detection, with SE scaled by sqrt(max(F_small, 1)).
 //   - lam_meso[m]: outer mesoscale weighted density
-//   - y_med[m]: median Y in the ball
-// Quadrant boundaries are aligned to the global PCA axis (ux, uy) passed by the caller so the
-// test is strictly SO(2) rotation-invariant and never triggers on 1D half-plane boundaries.
+//   - y_med[m]: median Y_mid in the ball
 std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>, py::array_t<double>>
 local_null_statistics(
     const ArrF64& x_arr,
     const ArrF64& y_arr,
     const ArrF64& w_arr,
-    const ArrF64& Y_arr,
+    const ArrF64& Ys_arr,
+    const ArrF64& Ym_arr,
+    const ArrF64& Yb_arr,
     const ArrI32& g_arr,
     const ArrF64& wg_arr,
     const ArrI64& m_idx_arr,
     const ArrF64& dm_arr,
     const ArrI64& nnm_arr,
-    int k1,
-    double v_ref,
+    int k_small,
+    int k_big,
+    double psi_s,
+    double psi_b,
+    double thin_scale,
     double var_g_glob,
     double ux,
     double uy,
@@ -1583,7 +1649,9 @@ local_null_statistics(
     const double* xp = x_arr.data();
     const double* yp = y_arr.data();
     const double* wp = w_arr.data();
-    const double* Yp = Y_arr.data();
+    const double* Ysp = Ys_arr.data();
+    const double* Ymp = Ym_arr.data();
+    const double* Ybp = Yb_arr.data();
     const int32_t* gp = g_arr.data();
     const double* wgp = wg_arr.data();
     const int64_t* midx = m_idx_arr.data();
@@ -1597,33 +1665,29 @@ local_null_statistics(
     double* ymed = ymed_arr.mutable_data();
 
     const int64_t k_core = std::max<int64_t>(4, std::min<int64_t>(40, k2 / 4));
-    const double n_eff_loc = std::max(static_cast<double>(k2) / std::max(static_cast<double>(k1), 1.0), 2.0);
-    const double se_v = std::sqrt(2.0 / (0.3675 * n_eff_loc));
-    const double mad_c = 1.4826022185076024;
+    const double k_eff = std::max(static_cast<double>(k2) * std::max(thin_scale, 1.0), 1.0);
+    // Exact Welch-Satterthwaite Gamma shape for upper-half shell-averaged r_j^2 (j = floor(k/2)+1..k).
+    auto satterthwaite_upper = [](int kk) -> double {
+        const int a0 = kk / 2;
+        double s1 = 0.0, s2 = 0.0;
+        for (int m = 1; m <= kk; ++m) {
+            const double c = static_cast<double>(std::min(kk - a0, kk - m + 1));
+            s1 += c;
+            s2 += c * c;
+        }
+        return (s1 * s1) / std::max(s2, kEps);
+    };
+    // Pade [0/1] Cochran-DOF shrinkage for p = 6 quadratic regressors over overlapping 2D k-NN disks.
+    const double df_s = 1.0 / (1.0 + 6.0 * satterthwaite_upper(k_small) / k_eff);
+    const double df_b = 1.0 / (1.0 + 6.0 * satterthwaite_upper(k_big) / k_eff);
+    const double mu_0 = std::log(df_b / df_s);
+    const double se_0 = (k2 > 0)
+        ? std::sqrt(static_cast<double>(k_big) / k_eff + 2.0 / static_cast<double>(k2))
+        : 1.0;
+    const bool can_ratio = (k_big > k_small) && (k2 >= std::max<int64_t>(24, static_cast<int64_t>(k_big) + 4));
+    constexpr double kSqrt2 = 1.41421356237309504880;
     const int nt = clamp_threads(n_threads);
     (void)nt;
-
-    auto run_sorted_hom = [&](const std::vector<int32_t>& gs, double& h_val, double& mu_val) {
-        const size_t sz = gs.size();
-        if (sz < 2) { h_val = 0.0; mu_val = 0.0; return; }
-        double s_pair = 0.0;
-        double s_mu = 0.0;
-        size_t i = 0;
-        const double inv_n = 1.0 / static_cast<double>(sz);
-        while (i < sz) {
-            size_t j = i + 1;
-            const int32_t gv = gs[i];
-            while (j < sz && gs[j] == gv) ++j;
-            const double c = static_cast<double>(j - i);
-            const double wv = wgp[gv];
-            s_pair += c * (c - 1.0) * wv;
-            const double pv = c * inv_n;
-            s_mu += pv * pv * wv;
-            i = j;
-        }
-        h_val = s_pair / (static_cast<double>(sz) * static_cast<double>(sz - 1));
-        mu_val = s_mu;
-    };
 
     {
         py::gil_scoped_release release;
@@ -1637,146 +1701,238 @@ local_null_statistics(
             const int64_t base = b * kp1;
 
             if (k2 < 12) {
-                zsp[b] = 0.0; zgn[b] = 0.0; lmeso[b] = kEps; ymed[b] = Yp[mi];
+                zsp[b] = 0.0; zgn[b] = 0.0; lmeso[b] = kEps; ymed[b] = Ymp[mi];
                 continue;
             }
 
-            std::vector<double> dx(static_cast<size_t>(k2));
-            std::vector<double> dy(static_cast<size_t>(k2));
-            std::vector<double> yn(static_cast<size_t>(k2));
-            std::vector<double> dtmp(static_cast<size_t>(k2));
+            const size_t uk2 = static_cast<size_t>(k2);
+            std::vector<double> dx(uk2), dy(uk2), rdx(uk2), rdy(uk2);
+            std::vector<double> ys_v(uk2), ym_v(uk2), yb_v(uk2), dtmp(uk2);
             double w_sum = 0.0;
             for (int64_t t = 0; t < k2; ++t) {
+                const size_t st = static_cast<size_t>(t);
                 const int64_t j = nnm[base + 1 + t];
-                dx[static_cast<size_t>(t)] = xp[j] - xm;
-                dy[static_cast<size_t>(t)] = yp[j] - ym;
-                yn[static_cast<size_t>(t)] = Yp[j];
-                dtmp[static_cast<size_t>(t)] = dm[base + 1 + t];
+                const double dxi = xp[j] - xm;
+                const double dyi = yp[j] - ym;
+                rdx[st] = dxi;
+                rdy[st] = dyi;
+                dx[st] = dxi;
+                dy[st] = dyi;
+                ys_v[st] = Ysp[j];
+                ym_v[st] = Ymp[j];
+                yb_v[st] = Ybp[j];
+                dtmp[st] = dm[base + 1 + t];
                 w_sum += wp[j];
             }
             const double rk2 = std::max(dtmp.back(), 1e-6);
             lmeso[b] = std::max(w_sum / (kPi * rk2 * rk2), kEps);
 
-            // Median distance and median Y
-            std::vector<double> ys = yn;
-            std::nth_element(ys.begin(), ys.begin() + k2 / 2, ys.end());
-            ymed[b] = ys[static_cast<size_t>(k2 / 2)];
+            std::vector<double> ym_tmp = ym_v;
+            std::nth_element(ym_tmp.begin(), ym_tmp.begin() + k2 / 2, ym_tmp.end());
+            ymed[b] = ym_tmp[uk2 / 2];
 
             std::nth_element(dtmp.begin(), dtmp.begin() + k2 / 2, dtmp.end());
-            const double rs = std::max(dtmp[static_cast<size_t>(k2 / 2)], 1e-12);
+            const double rs = std::max(dtmp[uk2 / 2], 1e-12);
+            const double inv_rs = 1.0 / rs;
 
-            double mx = 0.0, my = 0.0, myn = 0.0;
-            for (int64_t t = 0; t < k2; ++t) {
-                dx[static_cast<size_t>(t)] /= rs;
-                dy[static_cast<size_t>(t)] /= rs;
-                mx += dx[static_cast<size_t>(t)];
-                my += dy[static_cast<size_t>(t)];
-                myn += yn[static_cast<size_t>(t)];
+            double mx = 0.0, my = 0.0;
+            for (size_t t = 0; t < uk2; ++t) {
+                dx[t] *= inv_rs;
+                dy[t] *= inv_rs;
+                mx += dx[t];
+                my += dy[t];
             }
             const double inv_k2 = 1.0 / static_cast<double>(k2);
-            mx *= inv_k2; my *= inv_k2; myn *= inv_k2;
-            const double asym = std::hypot(mx, my);
-            const double iso_w = std::clamp(1.0 - asym * asym, 0.0, 1.0);
+            mx *= inv_k2;
+            my *= inv_k2;
+            const double asym2 = mx * mx + my * my;
+            const double iso_w = std::clamp(1.0 - asym2, 0.0, 1.0);
 
-            double sxx = 1e-12, syy = 1e-12, sxy = 0.0, sxy_y = 0.0, sxx_y = 0.0;
-            for (int64_t t = 0; t < k2; ++t) {
-                const double uxv = dx[static_cast<size_t>(t)] - mx;
-                const double uyv = dy[static_cast<size_t>(t)] - my;
-                const double ycv = yn[static_cast<size_t>(t)] - myn;
-                sxx += uxv * uxv;
-                syy += uyv * uyv;
-                sxy += uxv * uyv;
-                sxx_y += uxv * ycv;
-                sxy_y += uyv * ycv;
+            double f_micro = 1.0;
+            double z_sp_val = 0.0;
+            if (can_ratio && iso_w > 0.0) {
+                double A[6][6];
+                double bs[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                double bb[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                for (int r = 0; r < 6; ++r) {
+                    for (int c = 0; c < 6; ++c) A[r][c] = (r == c) ? 1e-10 : 0.0;
+                }
+                for (size_t t = 0; t < uk2; ++t) {
+                    const double uxv = dx[t] - mx;
+                    const double uyv = dy[t] - my;
+                    const double phi[6] = {1.0, uxv, uyv, uxv * uxv, kSqrt2 * uxv * uyv, uyv * uyv};
+                    const double vs = ys_v[t];
+                    const double vb = yb_v[t];
+                    for (int r = 0; r < 6; ++r) {
+                        const double pr = phi[r];
+                        bs[r] += pr * vs;
+                        bb[r] += pr * vb;
+                        for (int c = r; c < 6; ++c) A[r][c] += pr * phi[c];
+                    }
+                }
+                for (int r = 0; r < 6; ++r) {
+                    for (int c = 0; c < r; ++c) A[r][c] = A[c][r];
+                }
+                double coef_s[6], coef_b[6];
+                if (solve_spd_6x6(A, bs, coef_s) && solve_spd_6x6(A, bb, coef_b)) {
+                    double ss = 0.0, sb = 0.0;
+                    for (size_t t = 0; t < uk2; ++t) {
+                        const double uxv = dx[t] - mx;
+                        const double uyv = dy[t] - my;
+                        const double phi[6] = {1.0, uxv, uyv, uxv * uxv, kSqrt2 * uxv * uyv, uyv * uyv};
+                        double ps = 0.0, pb = 0.0;
+                        for (int r = 0; r < 6; ++r) {
+                            ps += coef_s[r] * phi[r];
+                            pb += coef_b[r] * phi[r];
+                        }
+                        const double rs_t = ys_v[t] - ps;
+                        const double rb_t = yb_v[t] - pb;
+                        ss += rs_t * rs_t;
+                        sb += rb_t * rb_t;
+                    }
+                    const double fs = (ss * inv_k2) / std::max(psi_s, kEps);
+                    const double fb = (sb * inv_k2) / std::max(psi_b, kEps);
+                    if (fs > 1e-12 && fb > 1e-12) {
+                        // Linear extrapolation of F(k) = F_micro + c*k to k -> 0 isolates sub-cell
+                        // compound-Poisson overdispersion without penalizing true cellular F_big > F_small.
+                        f_micro = (static_cast<double>(k_big) * fs - static_cast<double>(k_small) * fb)
+                                / static_cast<double>(k_big - k_small);
+                        z_sp_val = ((std::log(fb / std::max(fs, df_s)) - mu_0) / std::max(se_0, kEps)) * iso_w;
+                    }
+                }
             }
-            const double det = std::max(sxx * syy - sxy * sxy, 1e-12);
-            const double bx = (syy * sxx_y - sxy * sxy_y) / det;
-            const double by = (sxx * sxy_y - sxy * sxx_y) / det;
-
-            std::vector<double> resid(static_cast<size_t>(k2));
-            for (int64_t t = 0; t < k2; ++t) {
-                resid[static_cast<size_t>(t)] = (yn[static_cast<size_t>(t)] - myn)
-                    - bx * (dx[static_cast<size_t>(t)] - mx)
-                    - by * (dy[static_cast<size_t>(t)] - my);
-            }
-            std::vector<double> rtmp = resid;
-            std::nth_element(rtmp.begin(), rtmp.begin() + k2 / 2, rtmp.end());
-            double rmed = rtmp[static_cast<size_t>(k2 / 2)];
-            if ((k2 & 1) == 0) {
-                const double lo = *std::max_element(rtmp.begin(), rtmp.begin() + k2 / 2);
-                rmed = 0.5 * (rmed + lo);
-            }
-            for (int64_t t = 0; t < k2; ++t) rtmp[static_cast<size_t>(t)] = std::abs(resid[static_cast<size_t>(t)] - rmed);
-            std::nth_element(rtmp.begin(), rtmp.begin() + k2 / 2, rtmp.end());
-            double mad = rtmp[static_cast<size_t>(k2 / 2)];
-            if ((k2 & 1) == 0) {
-                const double lo = *std::max_element(rtmp.begin(), rtmp.begin() + k2 / 2);
-                mad = 0.5 * (mad + lo);
-            }
-            const double v_loc = (mad_c * mad) * (mad_c * mad);
-            zsp[b] = ((v_loc / std::max(v_ref, kEps)) - 1.0) / se_v * iso_w;
+            zsp[b] = z_sp_val;
 
             if (!do_gene || k2 < 64) {
                 zgn[b] = 0.0;
                 continue;
             }
 
-            // 4 PCA-aligned angular quadrants for ring vs core two-sample unbiased MMD^2
-            std::vector<int32_t> g_core(static_cast<size_t>(k_core));
-            for (int64_t t = 0; t < k_core; ++t) {
-                g_core[static_cast<size_t>(t)] = gp[nnm[base + 1 + t]];
+            // Local sub-cell exclusion radius (local median r_{k_d}) for pair-excluded MMD^2.
+            const double r_loc = std::exp(0.5 * ymed[b]);
+            const double r_excl = r_loc;
+            const double re2 = r_excl * r_excl;
+
+            const size_t ukc = static_cast<size_t>(k_core);
+            std::vector<int32_t> gc_raw(ukc);
+            std::vector<double> xc(ukc), yc(ukc);
+            for (size_t t = 0; t < ukc; ++t) {
+                gc_raw[t] = gp[nnm[base + 1 + static_cast<int64_t>(t)]];
+                xc[t] = rdx[t];
+                yc[t] = rdy[t];
             }
-            std::sort(g_core.begin(), g_core.end());
-            double h_cc = 0.0, mu_c = 0.0;
-            run_sorted_hom(g_core, h_cc, mu_c);
+            double s_cc = 0.0;
+            int64_t n_cc = 0;
+            for (size_t a = 0; a < ukc; ++a) {
+                const double xa = xc[a], ya = yc[a];
+                const int32_t ga = gc_raw[a];
+                const double wga = wgp[ga];
+                for (size_t c = a + 1; c < ukc; ++c) {
+                    const double ddx = xa - xc[c];
+                    const double ddy = ya - yc[c];
+                    if (ddx * ddx + ddy * ddy >= re2) {
+                        ++n_cc;
+                        if (gc_raw[c] == ga) s_cc += wga;
+                    }
+                }
+            }
+            if (n_cc < 10) {
+                zgn[b] = 0.0;
+                continue;
+            }
+            const double h_cc = s_cc / static_cast<double>(n_cc);
+            std::vector<int32_t> g_core_sorted = gc_raw;
+            std::sort(g_core_sorted.begin(), g_core_sorted.end());
 
             std::vector<int32_t> g_quad[4];
+            std::vector<double> x_quad[4], y_quad[4];
             for (int64_t t = k_core; t < k2; ++t) {
-                const int64_t j = nnm[base + 1 + t];
-                const double rdx = xp[j] - xm;
-                const double rdy = yp[j] - ym;
-                const double px = rdx * ux + rdy * uy;
-                const double pyv = -rdx * uy + rdy * ux;
+                const size_t st = static_cast<size_t>(t);
+                const double px = rdx[st] * ux + rdy[st] * uy;
+                const double pyv = -rdx[st] * uy + rdy[st] * ux;
                 const int q = (px >= 0.0 ? 0 : 1) + (pyv >= 0.0 ? 0 : 2);
-                g_quad[q].push_back(gp[j]);
+                g_quad[q].push_back(gp[nnm[base + 1 + t]]);
+                x_quad[q].push_back(rdx[st]);
+                y_quad[q].push_back(rdy[st]);
             }
 
+            // Kish-style micro-cluster overdispersion factor from F(0) (1.0 under Poisson/confluent tissue).
+            const double f_disp = std::sqrt(std::max(f_micro, 1.0));
             double z_qs[4] = {0.0, 0.0, 0.0, 0.0};
             for (int q = 0; q < 4; ++q) {
                 const size_t nq = g_quad[q].size();
                 if (nq < 15) { z_qs[q] = 0.0; continue; }
-                std::sort(g_quad[q].begin(), g_quad[q].end());
-                double h_qq = 0.0, mu_q = 0.0;
-                run_sorted_hom(g_quad[q], h_qq, mu_q);
+                const int32_t* gqp = g_quad[q].data();
+                const double* xqp = x_quad[q].data();
+                const double* yqp = y_quad[q].data();
 
-                // Cross term h_cq via sorted two-pointer merge + pooled variance
-                double h_cq_sum = 0.0;
+                double s_qq = 0.0;
+                int64_t n_qq = 0;
+                for (size_t a = 0; a < nq; ++a) {
+                    const double xa = xqp[a], ya = yqp[a];
+                    const int32_t ga = gqp[a];
+                    const double wga = wgp[ga];
+                    for (size_t c = a + 1; c < nq; ++c) {
+                        const double ddx = xa - xqp[c];
+                        const double ddy = ya - yqp[c];
+                        if (ddx * ddx + ddy * ddy >= re2) {
+                            ++n_qq;
+                            if (gqp[c] == ga) s_qq += wga;
+                        }
+                    }
+                }
+                if (n_qq < 10) { z_qs[q] = 0.0; continue; }
+
+                double s_cq = 0.0;
+                int64_t n_cq = 0;
+                for (size_t a = 0; a < ukc; ++a) {
+                    const double xa = xc[a], ya = yc[a];
+                    const int32_t ga = gc_raw[a];
+                    const double wga = wgp[ga];
+                    for (size_t c = 0; c < nq; ++c) {
+                        const double ddx = xa - xqp[c];
+                        const double ddy = ya - yqp[c];
+                        if (ddx * ddx + ddy * ddy >= re2) {
+                            ++n_cq;
+                            if (gqp[c] == ga) s_cq += wga;
+                        }
+                    }
+                }
+                if (n_cq < 10) { z_qs[q] = 0.0; continue; }
+
+                const double h_qq = s_qq / static_cast<double>(n_qq);
+                const double h_cq = s_cq / static_cast<double>(n_cq);
+
+                std::vector<int32_t> gq_sorted = g_quad[q];
+                std::sort(gq_sorted.begin(), gq_sorted.end());
                 double s_p2w = 0.0, s_p2w2 = 0.0;
                 size_t ic = 0, iq = 0;
-                const double inv_tot = 1.0 / static_cast<double>(g_core.size() + nq);
-                while (ic < g_core.size() || iq < nq) {
+                const double inv_tot = 1.0 / static_cast<double>(ukc + nq);
+                while (ic < ukc || iq < nq) {
                     int32_t gv;
-                    if (iq == nq || (ic < g_core.size() && g_core[ic] < g_quad[q][iq])) {
-                        gv = g_core[ic];
-                    } else if (ic == g_core.size() || g_quad[q][iq] < g_core[ic]) {
-                        gv = g_quad[q][iq];
+                    if (iq == nq || (ic < ukc && g_core_sorted[ic] < gq_sorted[iq])) {
+                        gv = g_core_sorted[ic];
+                    } else if (ic == ukc || gq_sorted[iq] < g_core_sorted[ic]) {
+                        gv = gq_sorted[iq];
                     } else {
-                        gv = g_core[ic];
+                        gv = g_core_sorted[ic];
                     }
-                    double cc = 0.0, cq = 0.0;
-                    while (ic < g_core.size() && g_core[ic] == gv) { ++ic; cc += 1.0; }
-                    while (iq < nq && g_quad[q][iq] == gv) { ++iq; cq += 1.0; }
+                    double cnt = 0.0;
+                    while (ic < ukc && g_core_sorted[ic] == gv) { ++ic; cnt += 1.0; }
+                    while (iq < nq && gq_sorted[iq] == gv) { ++iq; cnt += 1.0; }
                     const double wv = wgp[gv];
-                    if (cc > 0.0 && cq > 0.0) h_cq_sum += cc * cq * wv;
-                    const double pp = (cc + cq) * inv_tot;
+                    const double pp = cnt * inv_tot;
                     s_p2w += pp * pp * wv;
                     s_p2w2 += pp * pp * wv * wv;
                 }
-                const double h_cq = h_cq_sum / (static_cast<double>(g_core.size()) * static_cast<double>(nq));
                 const double stat = h_cc + h_qq - 2.0 * h_cq;
                 const double var_pool = std::max(std::max(s_p2w2 - s_p2w * s_p2w, 0.5 * var_g_glob), 1e-8);
-                const double fac = 1.0 / static_cast<double>(g_core.size()) + 1.0 / static_cast<double>(nq);
-                const double se_q = std::sqrt(2.0 * var_pool) * fac;
+                const double full_cc = 0.5 * static_cast<double>(ukc) * static_cast<double>(ukc - 1);
+                const double full_qq = 0.5 * static_cast<double>(nq) * static_cast<double>(nq - 1);
+                const double r_cc = std::sqrt(full_cc / static_cast<double>(n_cc));
+                const double r_qq = std::sqrt(full_qq / static_cast<double>(n_qq));
+                const double fac = r_cc / static_cast<double>(ukc) + r_qq / static_cast<double>(nq);
+                const double se_q = std::sqrt(2.0 * var_pool) * fac * f_disp;
                 z_qs[q] = stat / std::max(se_q, 1e-8);
             }
             std::sort(z_qs, z_qs + 4);
