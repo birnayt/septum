@@ -2,7 +2,7 @@
 
 **SEPTUM** is a zero-tuning-knob spatial transcript-to-cell segmentation engine for 2D and 3D subcellular spatial transcriptomics (Xenium, CosMx SMI, MERFISH, and sparse 2 µm binned Visium HD).
 
-On an independent five-dataset sealed evaluation with nuclear priors, version 0.3.0 raises strict 1:1 cytoplasm F1 from 0.520 to 0.564 (5 wins, 0 losses vs 0.2.0; 4 wins, 1 tie vs ProSeg; 5 wins, 0 losses vs Baysor) and cuts duplicate-detection false cells at 400,000 transcripts to zero.
+On an independent five-tissue sealed evaluation with nuclear priors (two tissues are sections of one study), version 0.3.0 raises strict 1:1 cytoplasm F1 from 0.520 to 0.564 median (5 wins, 0 losses vs. 0.2.0; 4 wins, 1 tie vs. ProSeg; 5 wins, 0 losses vs. Baysor), while trading purity for assignment accuracy (marker co-expression and hybrid-cell share are worse on 4 of 5 tissues vs. 0.2.0, with 1 tie; whether this is a real purity loss or reflects 0.2.0's fragments is being measured). It also cuts stain-free duplicate-detection false cells at 400,000 transcripts to zero.
 
 On the four-tissue seen-once holdout below, cytoplasm F1 ties or trails a plain 5 µm nuclear expansion by 0.1 to 5.5 points, while leading on membrane-only boundary F1 (3 of 3), cell IoU (3 of 4), and marker co-expression (4 of 4).
 
@@ -17,8 +17,8 @@ Version 0.3.0 runs a deterministic C++20/OpenMP solver with optional nuclear pri
 
 ## Highlights
 
-- **Independent sealed confirmation:** On 5 unseen sealed datasets, version 0.3.0 beats 0.2.0 5–0 on prior-assisted 1:1 cytoplasm F1 (+0.044 paired median) and cuts median cell-to-nucleus ratio from 1.9 to 1.2; median IoU moves from 0.660 to 0.593 (2 wins, 1 tie, 2 losses, paired −0.002) and stain-free 1:1 F1 improves on 3 of 5 datasets (+0.017 paired median; group medians 0.088 to 0.189, with stain-free MECR higher on 3 of 3).
-- **Zero false cells across 150 tested noise-only inputs (147 stain-free plus 3 small-N fake-prior inputs at <= 40,000; see Known issues for prior mode at N >= 200,000):** Plate 1 shows 148 of 148 (20 standard/extended, 14 duplicate/re-detection up to 400k transcripts and 10% triplets, 23 depth and square-lattice, 1 wide 20,000-gene panel, and 90 small-N runs), plus 2 tiled 1M-transcript Gaussian and disc nulls (150 total).
+- **Independent sealed evaluation (5 unseen tissues, 2 sections of one study):** Against 0.2.0, version 0.3.0 improves prior-assisted 1:1 cytoplasm F1 on 5 of 5 (median 0.5202 to 0.5637, mean 0.4769 to 0.5291; +0.0436 paired median) and cuts median cell-to-nucleus ratio from 1.9 to 1.2, but **trades purity for assignment accuracy**: marker co-expression (`MECR_both_present`) is worse on 4 of 5 with 1 tie (mean 0.0603 to 0.0977, median 0.0652 to 0.0676), and hybrid-cell share is worse on 4 of 5 with 1 tie (mean 0.1743 to 0.2818, median 0.1532 to 0.1690). Stain-free 1:1 F1 improves on 3 of 5 (median 0.0877 to 0.1892), while stain-free MECR is worse on 5 of 5 (mean 0.0201 to 0.0427, median 0.0228 to 0.0453). Whether the purity loss is real or reflects 0.2.0's fragments is being measured.
+- **Zero false cells across 150 tested noise-only inputs (147 stain-free plus 3 small-N fake-prior inputs at <= 40,000; see Known issues for prior mode at N >= 100,000–200,000):** Plate 1 shows 148 of 148 (20 standard/extended, 14 duplicate/re-detection up to 400k transcripts and 10% triplets, 23 depth and square-lattice, 1 wide 20,000-gene panel, and 90 small-N runs), plus 2 tiled 1M-transcript Gaussian and disc nulls (150 total).
 - **Stronger control-probe rejection:** Negative-control probes on the 283k breast region are left unassigned 8.87× more often than gene probes (31 of 162 probes, 19.1% vs 2.2%, up from 4.05× and 13 of 162 in 0.2.0).
 - **Fast, deterministic, and megascale-ready:** Segments 1.04M breast transcripts in 8.9 s on 16 CPU threads (4.2× faster than Baysor 0.9.0, 11.3× faster than ProSeg 3.2.0), scales up to 63.1M transcripts in 12.6 min, and converges on 457 of 457 tiled runs with 0 NaNs.
 - **Exact symmetries and explicit packaging:** Bit-identical across thread counts (1t vs 16t), 37° rotation ARI 1.00000 on 283k breast transcripts, and 0 RNG calls. Defines the `polygons` extra and fails loudly at build time if no C++20 compiler is available unless `SEPTUM_ALLOW_PURE_PYTHON=1` is set.
@@ -69,21 +69,21 @@ septum transcripts.parquet -o out_dir --threads 16 --anndata --polygons
 
 All CPU runs use 16 threads unless noted. Cytoplasm F1 and IoU are measured strictly on cytoplasmic transcripts outside input nuclei against each dataset's held-out stain segmentation.
 
-### Independent sealed evaluation (5 unseen datasets)
+### Independent sealed evaluation (5 unseen tissues)
 
-Aggregate-only results from the independent sealed evaluation suite on CPU (MECR computed on 3 matched panels). Version 0.3.0 beats 0.2.0 on 5 of 5 datasets for prior-assisted 1:1 cytoplasm F1 (+0.044 paired median).
+Aggregate-only results from the independent sealed evaluation suite on CPU across all 5 full-scale tissues (note: 2 of the 5 tissues are independent sections of one study; a 6th tiny vendor fixture is excluded from real-tissue aggregates). Earlier 0.3.0 notes quoted marker co-expression on only 3 panels due to a case-sensitive gene-matching bug in the scorer; the full 5-tissue results below supersede them.
 
-Paired prior IoU is 2 wins, 1 tie, 2 losses (−0.002 median; group medians 0.660 to 0.593), paired prior MECR ticks up by 0.0025 on 2 of 3 matched panels, and stain-free MECR rises on 3 of 3 as 0.2.0's up-to-13.3× over-splitting is reduced.
+Version 0.3.0 **trades purity for assignment accuracy on unseen tissue**: against 0.2.0 with priors, strict 1:1 cytoplasm F1 is better on 5 of 5 (+0.0436 paired median), while marker co-expression (`MECR_both_present`) is worse on 4 of 5 with 1 tie (mean 0.0603 to 0.0977; median 0.0652 to 0.0676) and hybrid-cell share is worse on 4 of 5 with 1 tie (mean 0.1743 to 0.2818; median 0.1532 to 0.1690). Stain-free marker co-expression is worse on 5 of 5 (mean 0.0201 to 0.0427; median 0.0228 to 0.0453). Against incumbents on prior-mode co-expression, 0.3.0 is **1 win, 0 ties, 4 losses** vs. ProSeg 3.2.0, **1 win, 0 ties, 4 losses** vs. Baysor 0.9.0, and **3 wins, 1 tie, 1 loss** vs. plain 5 µm Voronoi expansion (where 0.2.0 had 5 of 5). Paired prior IoU is 2 wins, 1 tie, 2 losses (−0.0022 paired median; group medians 0.6597 to 0.5926). Whether the purity loss is real or reflects 0.2.0's smaller fragments is being measured.
 
-| Method | Cyto F1 | Median IoU | MECR | Median time | Cells / nuclei |
-|---|---:|---:|---:|---:|---:|
-| SEPTUM 0.3.0 (prior) | 0.5637 | 0.5926 | 0.0644 | 8.9 s | 1.2 (1.0–2.6) |
-| SEPTUM 0.2.0 (prior) | 0.5202 | 0.6597 | 0.0652 | 8.3 s | 1.9 (1.0–4.2) |
-| SEPTUM 0.3.0 (no nuclei) | 0.1892 | 0.3369 | 0.0398 | 7.9 s | 3.5 (0.3–7.6) |
-| SEPTUM 0.2.0 (no nuclei) | 0.0877 | 0.2353 | 0.0228 | 11.0 s | 3.6 (0.3–13.3) |
-| ProSeg 3.2.0 | 0.3746 | 0.4570 | 0.0547 | 27.0 s | 1.0 |
-| Baysor 0.9.0 | 0.2801 | 0.6433 | 0.0355 | 23.8 s | 4.0 (1.4–15.7) |
-| Voronoi 5 µm | 0.5922 | 0.6734 | 0.0729 | 0.2 s | 1.0 |
+| Method | Cyto F1 1:1 (med / mean) | Median IoU (med / mean) | MECR (med / mean) | Hybrid (med / mean) | Median time | Cells / nuclei |
+|---|---:|---:|---:|---:|---:|---:|
+| SEPTUM 0.3.0 (prior) | 0.5637 / 0.5291 | 0.5926 / 0.6428 | 0.0676 / 0.0977 | 0.1690 / 0.2818 | 9.81 s | 1.2 |
+| SEPTUM 0.2.0 (prior) | 0.5202 / 0.4769 | 0.6597 / 0.6863 | 0.0652 / 0.0603 | 0.1532 / 0.1743 | 9.00 s | 1.9 |
+| SEPTUM 0.3.0 (no nuclei) | 0.1892 / 0.1765 | 0.3369 / 0.3288 | 0.0453 / 0.0427 | 0.1045 / 0.1116 | 8.88 s | 3.5 |
+| SEPTUM 0.2.0 (no nuclei) | 0.0877 / 0.1539 | 0.2353 / 0.2365 | 0.0228 / 0.0201 | 0.0386 / 0.0355 | 11.66 s | 3.6 |
+| ProSeg 3.2.0 | 0.3763 / 0.4252 | 0.4512 / 0.4403 | 0.0603 / 0.0863 | 0.1420 / 0.2657 | 27.56 s | 1.0 |
+| Baysor 0.9.0 (prior) | 0.2801 / 0.2975 | 0.6433 / 0.6449 | 0.0454 / 0.0528 | 0.0607 / 0.1034 | 25.97 s | 4.0 |
+| Voronoi 5 µm | 0.5922 / 0.5895 | 0.6734 / 0.6686 | 0.1422 / 0.1123 | 0.4631 / 0.3624 | 0.23 s | 1.0 |
 
 ### Four-tissue holdout (second evaluation)
 
