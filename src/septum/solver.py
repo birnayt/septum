@@ -49,11 +49,11 @@ _K_GRAPH = 20
 _K_DENS = 10
 _K_MESO = 400
 _K_MESO_MAX = 4000
-_K_REG_TX = 20000.0
+_K_REG_TX = 12000.0
 _M_MAX_CAP = 8000
 _K_CAND = 10
 _K_ANC = 64
-_K_PROBE = 400
+_K_PROBE = 200
 _PROBE_TARGET = 4000
 _G_TOP_MP = 384
 _K_TYPES_MAX = 24
@@ -271,11 +271,9 @@ def _fit_cell_type_hierarchy(
 
 def _half_decay_radius(radii: list[float], vals: list[float]) -> float:
     v0 = vals[0]
-    v_floor = max(0.0, min(vals[-1], v0))
-    span = v0 - v_floor
-    if span <= _EPS:
+    if v0 <= _EPS:
         return max(1.0, radii[min(2, len(radii) - 1)])
-    target = v_floor + 0.5 * span
+    target = 0.5 * v0
     for idx in range(1, len(vals)):
         if vals[idx] <= target:
             vp, vc = vals[idx - 1], vals[idx]
@@ -294,36 +292,22 @@ def _estimate_correlation_radius(
     log_lam_s: np.ndarray,
     s_gene: float,
     n_threads: int,
-    k_probe_req: int | None = None,
 ) -> float:
-    """Domain-decoupled, smooth s_gene-blended half-decay correlation radius in R_0 units."""
+    """Smooth s_gene-blended half-decay correlation radius in R_0 units."""
     n = coords.shape[0]
-    k_target = max(_K_PROBE, int(k_probe_req)) if k_probe_req is not None else _K_PROBE
-    k_phys = min(k_target, _K_MESO_MAX, n - 1)
-    if k_phys < 12:
+    k_probe = min(_K_PROBE, n - 1)
+    if k_probe < 12:
         return 1.5
-    rad_ord = None
     stride = max(1, n // _PROBE_TARGET)
-    stride_p = max(1, int(math.ceil(float(k_phys) / float(_K_MESO))))
-    if stride > 1 or (stride_p > 1 and n > 2 * _K_MESO):
+    if stride == 1:
+        q_idx = np.arange(n, dtype=np.int64)
+    else:
         cx_m = float(np.mean(coords[:, 0]))
         cy_m = float(np.mean(coords[:, 1]))
         r2 = np.round((coords[:, 0] - cx_m) ** 2 + (coords[:, 1] - cy_m) ** 2, 10)
-        rad_ord = np.argsort(r2, kind="mergesort")
-    q_idx = np.arange(n, dtype=np.int64) if stride == 1 else rad_ord[::stride].astype(np.int64)
-    if stride_p > 1 and n > 2 * _K_MESO:
-        th_p = np.sort(rad_ord[::stride_p]).astype(np.int64)
-        k_probe = min(int(math.ceil(float(k_phys) / float(stride_p))), th_p.size - 1)
-        dq, nnq_sub = cKDTree(coords[th_p]).query(coords[q_idx], k=k_probe + 1, workers=n_threads)
-        nnq = th_p[nnq_sub]
-    else:
-        k_probe = k_phys
-        dq, nnq = cKDTree(coords).query(coords[q_idx], k=k_probe + 1, workers=n_threads)
-    edges = [] if (k_probe >= 40 and stride_p == 1) else [1]
-    e_cur = _K_DENS
-    while e_cur <= k_probe + 1:
-        edges.append(e_cur)
-        e_cur *= 2
+        q_idx = np.argsort(r2, kind="mergesort")[::stride].astype(np.int64)
+    dq, nnq = cKDTree(coords).query(coords[q_idx], k=k_probe + 1, workers=n_threads)
+    edges = [e for e in (1, 10, 20, 40, 80, 140, 201) if e <= k_probe + 1]
     if edges[-1] < k_probe + 1:
         edges.append(k_probe + 1)
     if len(edges) < 3:
@@ -427,8 +411,7 @@ def _merge_compatible_peak_cells(
     act_m = cell_mass[active & (cell_mass > 0.0)]
     if act_m.size == 0:
         return 0
-    act_pr = cell_mass[active & (~elig) & (cell_mass > 0.0)]
-    max_merged_mass = 2.0 * float(np.median(act_pr if act_pr.size > 0 else act_m))
+    max_merged_mass = 2.0 * float(np.median(act_m))
 
     n = cid.shape[0]
     cell_peak = np.full(n_cells, -1e9, dtype=np.float64)
@@ -687,10 +670,6 @@ def _segment_single(
             log_lam2_s = np.ascontiguousarray(log_lam_su[site_inv], dtype=np.float64)
             rk_stat = du_n[:, ks_d]
             rk_stat_n = rk_stat[site_inv]
-            k_s_stat = min(max(2, ks_d // 2), ks_g)
-            k_b_stat = ks_g
-            rk_s_n = du_n[:, k_s_stat][site_inv]
-            rk_b_n = du_n[:, k_b_stat][site_inv]
             k_d_stat = ks_d
             n_stat = n_sites
         else:
@@ -708,10 +687,6 @@ def _segment_single(
         lam2, log_lam2_s = kernels.compute_density_and_smooth(d2_n, nn2, ws, k_d, 1.0, nt)
         rk_stat = d2_n[:, k_d]
         rk_stat_n = rk_stat
-        k_s_stat = min(max(2, k_d // 2), k_g)
-        k_b_stat = k_g
-        rk_s_n = d2_n[:, k_s_stat]
-        rk_b_n = d2_n[:, k_b_stat]
         k_d_stat = k_d
         n_stat = n
     else:
@@ -727,14 +702,10 @@ def _segment_single(
     eff_area = max(float(kernels.deterministic_sum_1d(area_capped)), _EPS)
     lam_ref = w_tot / eff_area
 
-    # 3. Local inhomogeneous-Poisson null calibration (quadratic multi-scale Fano ratio + pair-excluded MMD^2)
+    # 3. Local inhomogeneous-Poisson null calibration (detrended density + quadrant MMD^2)
     log_r2 = 2.0 * np.log(np.maximum(rk_stat, 1e-6))
     log_r2_n = np.ascontiguousarray(2.0 * np.log(np.maximum(rk_stat_n, 1e-6)), dtype=np.float64)
-    log_r2_s_n = np.ascontiguousarray(2.0 * np.log(np.maximum(rk_s_n, 1e-6)), dtype=np.float64)
-    log_r2_b_n = np.ascontiguousarray(2.0 * np.log(np.maximum(rk_b_n, 1e-6)), dtype=np.float64)
     psi1 = _V_MAD_GAMMA10 if k_d_stat == 10 else float(polygamma(1, k_d_stat))
-    psi_s = float(polygamma(1, k_s_stat))
-    psi_b = float(polygamma(1, k_b_stat))
     mad_lr = _MAD_TO_STD * float(np.median(np.abs(log_r2 - float(np.median(log_r2)))))
     v_obs_rob = mad_lr * mad_lr
     n_eff_s = max(float(n_stat) / float(k_d_stat), 2.0)
@@ -855,24 +826,27 @@ def _segment_single(
             dm_c = np.ascontiguousarray(dm_c, dtype=np.float64)
             nnm_c = np.ascontiguousarray(nnm_c, dtype=np.int64)
         zsp_c, zgn_c, lm_c, _ = kernels.local_null_statistics(
-            xn, yn, ws, log_r2_s_n, log_r2_n, log_r2_b_n, gs, wg, mi_c, dm_c, nnm_c,
-            k_s_stat, k_b_stat, psi_s, psi_b, thin_scale, var_p, ux, uy, do_gene_loc, nt,
+            xn, yn, ws, log_r2_n, gs, wg, mi_c, dm_c, nnm_c,
+            k_d_stat, psi1, var_p, ux, uy, do_gene_loc, nt,
         )
         z_sp_m[s0:s1] = zsp_c
         z_gn_m[s0:s1] = zgn_c
         lam_meso_m[s0:s1] = lm_c * thin_scale
 
-    # Null standardization: z_sp_m uses the analytical Cochran-DOF Fisher-z scaling without empirical offset/divisor;
+    # Exact null standardization: detrended MAD-variance z_sp ~ (-0.21, 0.55) independent of G/Zipf;
     # 2nd-order-stat MMD^2 z_gn has mean <= 0 across all G (up to zero-inflated G=5000) and sd ~ 0.58.
-    # Regional-median Stouffer pooling is outlier- and step-proof via the CLT-Gaussian sample median.
-    z_sp_s = z_sp_m
+    # Regional-median Stouffer pooling over ~12k transcripts: CLT-Gaussian median is outlier- and step-proof,
+    # while point-level z_sp_m / z_gn_m remain un-inflated to preserve exact upper-tail null calibration.
+    z_sp_off = 0.15 / float(stride_m)
+    z_sp_s = (z_sp_m + z_sp_off) / 0.60
     z_gn_s = z_gn_m / 0.60
 
     m_tree = cKDTree(pts2_n[m_idx])
     tx_per_m = max(float(n) / max(float(n_m), 1.0), 1.0)
-    k_cap = max(12, min(400, int(round(0.15 * n_m))))
+    k_cap = max(12, min(200, int(round(0.08 * n_m))))
     k_reg_sp = int(np.clip(round(_K_REG_TX / tx_per_m), min(12, n_m), min(k_cap, n_m)))
-    k_reg_gn = int(np.clip(round(1.5 * _K_REG_TX / tx_per_m), min(12, n_m), min(k_cap, n_m))) if do_gene_loc else 0
+    k_cap_gn = max(12, min(400, int(round(0.15 * n_m))))
+    k_reg_gn = int(np.clip(round(2.5 * _K_REG_TX / tx_per_m), min(12, n_m), min(k_cap_gn, n_m))) if do_gene_loc else 0
     k_reg_q = max(k_reg_sp, k_reg_gn)
     if k_reg_sp >= 12 and n_m >= 12:
         _, nm_reg = m_tree.query(pts2_n[m_idx], k=k_reg_q, workers=nt)
@@ -906,9 +880,6 @@ def _segment_single(
         nm_k = nm_k[:, None]
     nm_1 = nm_k[:, 0]
     s_loc_i = np.ascontiguousarray(1.0 - np.prod(1.0 - np.clip(s_loc_m[nm_k], 0.0, 1.0 - _EPS), axis=1), dtype=np.float64)
-    z_crit_m = math.sqrt(2.0 * math.log(max(float(n_m), float(n_genes), 20.0)))
-    s_gn_pt_m = 1.0 / (1.0 + np.exp(-np.clip(0.5 * (np.maximum(0.0, z_gn_m) ** 2 - z_crit_m ** 2), -50.0, 50.0)))
-    s_gn_pk_i = np.ascontiguousarray(1.0 - np.prod(1.0 - np.clip(s_gn_pt_m[nm_k], 0.0, 1.0 - _EPS), axis=1), dtype=np.float64)
     lam_meso_i = np.ascontiguousarray(lam_meso_m[nm_1], dtype=np.float64)
     bf_gate_loc_i = np.minimum(0.0, np.log(np.maximum(s_loc_i, _EPS) / np.maximum(1.0 - s_loc_i, _EPS)))
 
@@ -931,6 +902,8 @@ def _segment_single(
         if out_pos2.size > 0:
             d_o2, i_o2 = pr_tree2.query(pts2_n[out_pos2], k=1, workers=nt)
             in_ann = d_o2 <= max(1.5 * r_nuc_2d, 1.5)
+            in_cyto = in_ann & (d_o2 >= 0.5 * r_nuc_2d)
+            lam_cyto_ref = float(np.median(lam2[out_pos2[in_cyto]])) if np.any(in_cyto) else (float(np.median(lam2[out_pos2[in_ann]])) if np.any(in_ann) else float(np.median(lam2[pr_pos2])))
             c_in = prior_c[pr_pos2] - 1
             cnt_in = np.bincount(c_in, minlength=n_pr)
             sum_in = np.bincount(c_in, weights=log_r2_n[pr_pos2], minlength=n_pr)
@@ -946,6 +919,7 @@ def _segment_single(
                 z_pd = 0.0
         else:
             z_pd = 0.0
+            lam_cyto_ref = float(np.median(lam2[pr_pos2]))
         s_pr_dens = _sigmoid_clamped(0.5 * (z_pd * z_pd - z_crit_loc ** 2))
         z_pr_dm, _ = _compute_prior_dm_significance(prior_c, gs, ws, n_pr, n_genes)
         s_pr_gene = _sigmoid_clamped(0.5 * (max(0.0, z_pr_dm) ** 2 - z_crit ** 2))
@@ -965,6 +939,7 @@ def _segment_single(
         z_pr_dm = 0.0
         s_pr_ev = 0.0
         kappa_prior = 0.0
+        lam_cyto_ref = 0.0
 
     # Continuous anisotropic z scaling on dimensionless unit-std zn (invariant to axial units)
     w_z_n = 0.0
@@ -1056,7 +1031,7 @@ def _segment_single(
         d_nuc_scale = 0.0
 
     # Smooth continuous scale blending (no kappa_prior cliff)
-    h_mode_sf = _estimate_correlation_radius(coords, gs, p_global, log_lam_s, s_gene, nt, k_probe_req=int(round(2.0 * m_cell_est)))
+    h_mode_sf = _estimate_correlation_radius(coords, gs, p_global, log_lam_s, s_gene, nt)
     if n_pr > 0:
         h_mode_pr = max(1.5 * r_nuc_med, 1.5 * h_kde)
         h_mode = kappa_prior * h_mode_pr + (1.0 - kappa_prior) * h_mode_sf
@@ -1070,15 +1045,11 @@ def _segment_single(
         sigma_surf_0 = sigma_iso
     sigma_surf = sigma_surf_0
 
-    # Single continuous local peak threshold: smoothly blends from lam_bg (stain-free) to
-    # expression-coherence-gated local contrast as kappa_prior -> 1. Peaks with enclosed 4-quadrant
-    # MMD^2 evidence (s_gn_pk_i -> 1) only need lam2 > lam_bg (recovering packed 84%-coverage and
-    # sparse 0.3x-0.5x nucleus-less cells); transcriptionally flat regions require the Gamma(k_d)
-    # excess over mesoscale intensity lam_meso_i * exp(z_crit_loc * sqrt(psi_1(k_d))).
+    # Single continuous local Bayes-factor peak threshold: smoothly shifts from lam_bg (stain-free)
+    # to median cytoplasmic-annulus density around prior nuclei as kappa_prior -> 1, so out-of-section
+    # cytoplasm-only cells remain detectable even when nuclei are much denser than cytoplasm.
     if n_pr > 0 and kappa_prior > 1e-6:
-        lam_meso_ex = lam_meso_i * math.exp(z_crit_loc * math.sqrt(psi1))
-        lam_pk_pr = (1.0 - s_gn_pk_i) * np.maximum(lam_bg, lam_meso_ex) + s_gn_pk_i * lam_bg
-        lam_pk_base = (1.0 - kappa_prior) * lam_bg + kappa_prior * lam_pk_pr
+        lam_pk_base = (1.0 - kappa_prior) * lam_bg + kappa_prior * max(lam_cyto_ref, lam_bg)
     else:
         lam_pk_base = lam_bg
     lam_pk_thresh = np.ascontiguousarray(lam_pk_base * np.exp(-bf_gate_loc_i), dtype=np.float64)
@@ -1096,7 +1067,7 @@ def _segment_single(
             {
                 "n_tx": n, "n_genes": n_genes, "n_cells": 0, "n_prior_cells": 0, "n_peak_seeds": 0,
                 "n_types": 1, "dim": dim, "backend": backend_used, "r0": float(r0_diag),
-                "k_meso_phys": int(k_meso_phys), "w_z": float(w_z),
+        "k_meso_phys": int(k_meso_phys), "w_z": float(w_z),
                 "z_space": float(z_space), "z_gene": float(z_gene), "s_space": float(s_space),
                 "s_gene": float(s_gene), "s_signal": float(s_signal), "kappa_prior": 0.0,
                 "n_outer": 0, "max_outer": _MAX_OUTER, "converged": True, "final_flip_frac": 0.0,
@@ -1181,7 +1152,11 @@ def _segment_single(
     gamma_ot = 1.0 / (1.0 + var_size)
     b_prior_bonus = math.log((1.0 + kappa_prior) / max(1.0 - kappa_prior, 1e-3))
     min_cell_mass_base = max(3.0, 0.5 * float(k_d))
-    min_cell_mass = min_cell_mass_base
+    if n_pr > 0 and kappa_prior > 1e-6:
+        p50_pr = float(np.median(w_pr_c))
+        min_cell_mass = max(min_cell_mass_base, kappa_prior * 0.25 * p50_pr)
+    else:
+        min_cell_mass = min_cell_mass_base
     min_mass_pr = (1.0 - kappa_prior) * min_cell_mass_base + kappa_prior * 1.0
 
     m_nuc_g = np.ones(n_genes, dtype=np.float64)
@@ -1204,7 +1179,6 @@ def _segment_single(
     eye_d = np.eye(dim, dtype=np.float64)
 
     damp = 1.0
-    n_osc = 0
     prev_flip = 1.0
     for it in range(_MAX_OUTER):
         n_outer_done = it + 1
@@ -1216,7 +1190,7 @@ def _segment_single(
 
         m_nuc_c, m_cyto_c, mu_pos, prec_pos, logdet_pos = kernels.accumulate_moments_and_gaussians(
             coords, ws, prior_c, cand, Pfg, mu_init, sigma_iso, kappa_prior,
-            active, it >= 1, n_pr, min_cell_mass, min_mass_pr, nt,
+            active, it >= 1, n_pr, (min_cell_mass if it > 6 else min_cell_mass_base), min_mass_pr, nt,
         )
         cell_mass = m_nuc_c + m_cyto_c
         if it >= 1 and not np.any(active):
@@ -1230,7 +1204,7 @@ def _segment_single(
             mu_pos[n_pr:] = mu_init[n_pr:]
             prec_pos[n_pr:] = eye_d / var0_pk
             logdet_pos[n_pr:] = float(dim) * math.log(var0_pk)
-        logdet_ref = float(dim) * math.log(max(sigma_iso * sigma_iso, 1e-4))
+        logdet_ref = float(np.median(logdet_pos[active])) if np.any(active) else 0.0
 
         if it >= 1:
             g_nuc, g_cyto, g_bg, area_bg = kernels.accumulate_gene_pools(gs, ws, prior_c, P0, area_capped, n_genes)
@@ -1239,7 +1213,7 @@ def _segment_single(
             w_reg_bg = _W_REG_BG * w_tot
             lam_bg_mle = (w_bg + w_reg_bg) / max(area_bg + w_reg_bg / lam_bg_0, _EPS)
             lam_bg_loc = max(0.5 * lam_bg_loc + 0.5 * lam_bg_mle, _EPS)
-            lam_bg = max(0.5 * (pi_0 * lam_ref) + 0.5 * (lam_bg_loc / math.sqrt(math.e)), _EPS)
+            lam_bg = max(0.5 * (pi_0 * lam_ref) + 0.5 * (lam_bg_loc / math.e), _EPS)
             alpha_bg = float(n_genes)
             p_bg = (g_bg + alpha_bg * p_global) / max(w_bg + alpha_bg, _EPS)
 
@@ -1334,9 +1308,8 @@ def _segment_single(
 
         if it >= 2 and not did_merge:
             final_flip = float(np.mean(cur_cid != prev_cid))
-            if it >= 3 and final_flip > prev_flip:
-                n_osc += 1
-                damp = 1.0 / (1.0 + float(n_osc))
+            if it >= 3 and final_flip > 1.02 * prev_flip:
+                damp = max(0.15, 0.7 * damp)
             prev_flip = final_flip
             if it >= 4 and final_flip < _FLIP_TOL:
                 converged = True

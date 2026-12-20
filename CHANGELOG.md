@@ -2,23 +2,6 @@
 
 All notable changes to SEPTUM are documented here.
 
-## [0.3.0] - 2026-12-19
-
-### Improved
-- **Expression-gated local-contrast unanchored peak threshold:** Replaces the global perinuclear cytoplasmic-annulus median (`lam_cyto,ref`, plus `0.5 * r_nuc,2d`, `0.25 * median(w_pr)`, and `it > 6`) with enclosed four-quadrant `MMD^2` point-level evidence (`z_crit,m = sqrt(2 ln max(|M|, G, 20))`, broadcast over `nm_k`) blended smoothly with `Gamma(k_d)` mesoscale excess `lam_meso,i * exp(z_crit,loc * sqrt(psi_1(k_d)))`. Recovers nucleus-less cells across sparse (`0.3x–0.5x` density at 27% coverage: `18–20/20`), medium (`46–66%`: `19–20/20`), and tightly packed (`84%`: `10–15/20`) tissues while suppressing transcriptionally flat pockets (`2.1–7.0%` with nuclei).
-- **Empirical half-power gene LLR tempering (`0.5`) & `sqrt(e)` background divisor:** Applies empirical tempering `0.5` to `T_gene` across C++20, reference, and CUDA FP64 backends to curb single-molecule boundary flips on real spatially correlated tissue, and replaces `e` with `sqrt(e)` in `lam_bg_loc` (trading `-1.4 pp` macro F1 / `-6.6 pp` background recall on conditionally independent synthetic `S4` for large real-tissue and membrane-only stain gains; see `C3_CONSTANT_AUDIT.md` and `README.md`). Matches 5 µm Voronoi on breast ROI (`0.687` vs `0.687`), beats it on 1.04M breast full (`0.677` vs `0.675`), lifts membrane-only F1 on ovary (`0.489 → 0.516`), prostate (`0.487 → 0.535`), and skin (`0.461 → 0.510`), and keeps MECR Jaccard strictly below 5 µm Voronoi across all 6 stained dev/regression datasets.
-- **Quadratic-detrended multi-scale Fano-ratio & beyond-overlap `MMD^2` null:** Replaces linearly detrended MAD variance of `Y_10` with an `SO(2)`-isometric 6-parameter quadratic OLS log Fano-ratio `ln(F_20 / F_5)` (reusing already-computed 20-NN radii, with Cochran-DOF `p/2 = 3` and extrapolated `F_micro` Kish dispersion) and pair-excluded four-quadrant `MMD^2` (`d >= 0.5 * r_loc`). Eliminates the empirical `+0.15 / stride_m` and `/ 0.60` rescaling on `z_sp`, drops `1x|4x` step and sinusoidal-stripe nulls to `0` cells (`20/20` standard and extended nulls = `0.0%`), and eliminates false cells on `20%` random-gene and `20%` same-gene optical re-detection (`0.0%`, down from `4.3%` and `22.6%`).
-- **Scale-anchored `logdet_ref` & domain-decoupled adaptive `_K_PROBE`:** Anchors `logdet_ref = dim * ln max(sigma_iso^2, 1e-4)`, subtracts the outer-ring domain plateau in `_half_decay_radius`, and scales `h_mode,sf` probe depth adaptively across `[400, _K_MESO_MAX]` with radial thinning and doubling shells. Lifts stain-free cytoplasm F1 across breast, ovary, and pancreas ROIs (`2.1×` breast `0.141 → 0.301`, `3.6×` ovary `0.064 → 0.230`, `1.2×` pancreas `0.303 → 0.365` vs v0.2.0) and corrupted-prior `S5` foreground ARI (`0.865 → 0.912`).
-- **Robbins-Monro harmonic oscillation damping:** Replaces `if flip > 1.02 * prev_flip: damp = max(0.15, 0.7 * damp)` with `damp = 1 / (1 + n_osc)` on `flip > prev_flip`, removing three magic constants (`1.02`, `0.7`, `0.15`) while preserving 100% convergence.
-
-### Fixed
-- Floored the Fano-ratio denominator at `max(F_small, df_small)` so hyper-uniform sub-Poisson regular 2D square lattices (0%–50% missing) return `0` cells instead of inflating `ln(F_big / F_small)` (active on ~50% of Poisson-null maxima; shifts unthinned null mean to `-0.67` and trades lower stain-free recall on real breast/ovary against lattice null safety).
-- Computed the fragment-merge mass ceiling from active prior-anchored (`not elig`) cells when present so numerous small unanchored fragments cannot depress `median(cell_mass)` and split transcript-rich elongated/crescent cells (`700`–`1,500` tx/cell: `46–54` cells vs `83–88`; trades corrupted-prior `S5` ARI `0.954 → 0.912`, still `+4.7 pp` above v0.2.0).
-- Handled float, nullable integer, uint64 overflow, categorical, boolean, and bytes-with-null columns cleanly in `load_transcripts` (#2).
-- Shifted moment accumulation around `mu_init` in `_core.cpp` and `reference.py` to avoid catastrophic covariance cancellation at large coordinate offsets (#3).
-- Preserved 2D/3D coordinate scale invariance via unconditional exact power-of-two scaling, overflow-only diagnostic clamping (preserving `NaN`), and excluded self-matches in `w_z` nearest-nucleus semivariogram (#1).
-- Fixed minor diagnostic dict indentation in `solver.py` and upgraded the out-of-section regression test to score true 1-to-1 unanchored per-cell F1 `>= 0.5`, plus added regression tests for `20%` same-gene optical re-detection, `1x|4x` step null, and sparse `0.35x–0.7x` out-of-section recovery (44 total tests including community PRs #1–#3; 43 CPU tests passing with `-W error`, 1 CUDA test).
-
 ## [0.2.0] - 2026-12-19
 
 ### Improved
@@ -31,11 +14,6 @@ All notable changes to SEPTUM are documented here.
 - **Wider surface anchor lookup:** Increases `_K_ANC` from 32 to 64 on all prior nuclear transcripts so dense 5,000-gene panels sample multiple adjacent nuclei.
 
 ### Fixed
-- Floored the Fano-ratio denominator at `max(F_small, df_small)` so hyper-uniform sub-Poisson regular 2D square lattices (0%–50% missing) return `0` cells instead of inflating `ln(F_big / F_small)` (active on ~50% of Poisson-null maxima; shifts unthinned null mean to `-0.67` and trades lower stain-free recall on real breast/ovary against lattice null safety).
-- Computed the fragment-merge mass ceiling from active prior-anchored (`not elig`) cells when present so numerous small unanchored fragments cannot depress `median(cell_mass)` and split transcript-rich elongated/crescent cells (`700`–`1,500` tx/cell: `46–54` cells vs `83–88`; trades corrupted-prior `S5` ARI `0.954 → 0.912`, still `+4.7 pp` above v0.2.0).
-- Handled float, nullable integer, uint64 overflow, categorical, boolean, and bytes-with-null columns cleanly in `load_transcripts` (#2).
-- Shifted moment accumulation around `mu_init` in `_core.cpp` and `reference.py` to avoid catastrophic covariance cancellation at large coordinate offsets (#3).
-- Preserved 2D/3D coordinate scale invariance via unconditional exact power-of-two scaling, overflow-only diagnostic clamping (preserving `NaN`), and excluded self-matches in `w_z` nearest-nucleus semivariogram (#1).
 - Passed `min_mass_pr` explicitly to `accumulate_moments_and_gaussians` (`_core.cpp`, `reference.py`) so small prior-anchored cells (e.g., infiltrating T cells) are never pruned by the density-scaled unanchored floor during EM.
 - Lowered the merge early-return guard from `sum(elig) < 2` to `< 1` so a lone unanchored fragment can merge into its matching prior-anchored cell.
 - Prevented double-counting point-level posteriors when `|M| < 12` in regional pooling.

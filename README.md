@@ -2,15 +2,15 @@
 
 **SEPTUM** is a zero-tuning-knob spatial transcript-to-cell segmentation engine for 2D and 3D subcellular spatial transcriptomics (Xenium, CosMx SMI, MERFISH, and sparse 2 µm binned Visium HD).
 
-Version 0.3.0 combines a deterministic C++20/OpenMP solver with optional nuclear priors, a multi-scale Fano-ratio local noise model, expression-gated out-of-section seeding, and an optional FP64 CUDA backend. Every internal constant is documented in [METHOD.md](METHOD.md) and audited in [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md).
+Version 0.2.0 combines a deterministic C++20/OpenMP solver with optional nuclear or stain priors, a cell-density-adaptive local noise model, and an optional FP64 CUDA backend. Every internal constant is dimensionless and documented in [METHOD.md](METHOD.md) and [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md), with zero user-facing tuning knobs.
 
 ## Highlights
 
-- **Zero tuning knobs:** Scale, axial anisotropy, local-null window size, prior concordance, cell-type rank, compartment shifts, and background rates are inferred directly from each dataset.
-- **Stronger membrane agreement and lower bleed:** On four new sealed blind tissues, SEPTUM beats 5 µm Voronoi on membrane-only F1 in 3 of 3 stained Xenium Prime regions, median IoU in 3 of 4, and MECR in 4 of 4 (and 23 of 23 datasets overall), while beating ProSeg 3.2.0 by 13 to 28 pp and Baysor 0.9.0 by 34 to 40 pp (4.1–9.6× and 3.5–4.5× faster).
-- **Fast, deterministic, and scale-invariant:** Segments 1.04M transcripts in 8.1 s on 16 CPU threads (4.6× faster than Baysor 0.9.0, 12.4× faster than ProSeg 3.2.0), with bit-identical 1t vs 16t output, 37° rotation ARI 1.00000 on 283,358 real breast transcripts, and unconditional exact power-of-two scaling across 1e-160 to 1e+160.
-- **Zero false cells on 137 of 137 tested noise inputs:** Returns 0 cells across all 20 homogeneous, smooth, and extreme-shape nulls (including sharp 1×→4× steps, sinusoidal stripes, and 1.4M Poisson), 4 optical re-detection nulls (up to 100% paired duplicates), 20 depth-preserving and rising-depth redraws, square lattices, a combined two-zone density step, and 90 small-N nulls.
-- **Scales to full slides with 100% convergence:** Haloed disjoint-core tiling runs automatically above 1.5M transcripts, completing 234.3M unique real transcripts (238M counting regions beside parent slides) with 457 of 457 tiled runs converged and 0 NaNs (up to 63.1M transcripts in 13.6 min; 36.9 GB peak RSS).
+- **Zero tuning knobs:** Characteristic scale, axial anisotropy, local-null window size, prior concordance, cell-type rank, compartment shifts, and background rates are inferred directly from each dataset.
+- **Fast, deterministic, and rotation-invariant:** Segments 1.04 million transcripts in 9.3 s on 16 CPU threads (4.0× faster than Baysor 0.9.0 and 10.8× faster than ProSeg 3.2.0), with bit-identical output across thread counts (1t vs 16t max difference 0.0) and 37° rotation ARI 1.00000 on 283,358 real breast transcripts.
+- **Local noise control:** Returns 0 false cells across 18 of 20 tested noise inputs (3 homogeneous Poisson, 7 smooth or flat inhomogeneous, and 8 extreme inputs including 1.4M-transcript Poisson and curved Gaussian clouds with random-transcript-centered fake nuclei), plus 0/90 seeds on small-N nulls (N = 300, 1,000, 5,000; G = 50).
+- **Scales to full slides with 100% convergence:** Haloed disjoint-core tiling runs automatically above 1.5 million transcripts, completing 227.4 million unique real transcripts (231M counting regions alongside parent slides) across 12 datasets with 450 of 450 tiled runs converged and 0 NaNs (up to 63.1M transcripts in 16.4 min; up to 29.9 GB RSS on a stopped 149.4M-transcript lung slide).
+- **Standard outputs:** Exports per-transcript labels, posterior probabilities, AnnData count matrices (`.h5ad`), and optional GeoJSON cell polygons.
 
 ![SEPTUM benchmark overview](figures/plate1_benchmark_overview.png)
 
@@ -54,131 +54,117 @@ adata = res.to_anndata(gene_id, x, y, z=z, gene_names=gene_names)
 septum transcripts.parquet -o out_dir --threads 16 --anndata --polygons
 ```
 
-The CLI auto-detects standard Xenium, CosMx, and MERFISH columns (including float, nullable integer, categorical, and bytes-with-null columns) and writes outputs atomically. Filter decoded transcripts by quality score (`qv`) or negative-control probes upstream when desired.
+The CLI auto-detects standard Xenium, CosMx, and MERFISH columns and writes `assignments.parquet`, `summary.json`, and optional `cells.h5ad` and `cell_polygons.geojson` atomically. Note that `load_transcripts` does not filter by quality score (`qv`) or drop negative-control probes automatically; filter decoded transcripts upstream when desired.
 
 ## How it works
 
 SEPTUM treats segmentation as sparse log-domain unbalanced Optimal Transport with an unconstrained extracellular background sink. Full equations live in [METHOD.md](METHOD.md).
 
-1. **Multi-scale local null calibration:** Normalizes coordinates by unconditional exact power-of-two scaling and median 10-NN distance, combining a quadratic-detrended log Fano-ratio test (with sub-Poisson lattice floor), a beyond-overlap four-quadrant MMD² gene test, and regional-median Stouffer pooling.
-2. **Paired prior fusion and 3D scaling:** Evaluates prior concordance from paired per-nucleus outer-annulus contrast and Dirichlet-Multinomial overdispersion within the 2D nuclear radius. Axial coordinates scale continuously by intraclass correlation on unit-std `z` (excluding coincident-nucleus self-matches).
-3. **Expression-gated seeding and Sinkhorn EM:** Uses enclosed four-quadrant MMD² evidence to admit out-of-section nucleus-less cells across packed and sparse tissues while suppressing flat pockets. Tracks 10 sparse candidates per transcript with shifted moment accumulation and harmonic oscillation damping until damped flip fraction drops below 0.001.
+1. **Adaptive local null calibration:** Normalizes coordinates by median 10-NN distance and sets a local-null window spanning roughly three cells (400 to 4,000 transcripts via centroid-centered radial-rank thinning). At each evaluated local density maximum, it combines an isotropy-weighted linearly detrended MAD-variance test, a four-quadrant unbiased MMD² gene test, and regional-median Stouffer pooling without a single dataset-wide homogeneity switch.
+2. **Paired prior fusion and 3D scaling:** Evaluates prior concordance from paired per-nucleus outer-annulus density contrast and Cochran-Pearson Dirichlet-Multinomial overdispersion, measuring peak coverage within the physical 2D nuclear radius. Axial coordinates are scaled continuously by intraclass correlation so flat monolayers remain 2D while stacked layers separate in 3D.
+3. **Unanchored seeding and Sinkhorn EM:** Shifts unanchored peak thresholds smoothly toward the perinuclear cytoplasmic-annulus density as prior trust rises, protecting prior-anchored cells with an explicit base floor. Tracks 10 sparse candidate cells per transcript with adaptive oscillation-aware damping (safety ceiling 250 iterations) until flip fraction drops below 0.001.
 
 ## Benchmarks
 
-All CPU timings were measured on an x86_64 machine with 16 CPU threads. Machine-readable JSON files live in [benchmarks/](benchmarks/).
+All CPU timings below were measured on the same x86_64 host with 16 CPU threads (GPU unused). GPU timings are explicitly tagged as NVIDIA H100 80GB HBM3. Machine-readable JSON files live in [benchmarks/](benchmarks/).
 
 ### Development regions: held-out stain agreement and specificity (16 CPU threads)
 
-All prior-assisted methods ran with identical nuclear priors and strict 1-to-many precision. `MECR` is the mean Jaccard mutually exclusive co-expression rate across lineage marker pairs (lower is better); `Hybrid` is the fraction of cells expressing two or more mutually exclusive lineages.
+All prior-assisted methods ran with identical nuclear priors and strict 1-to-many precision (unanchored cells predicted on true background do not count as true positives). `MECR` is the mean Jaccard mutually exclusive co-expression rate across lineage marker pairs (lower is better); `Hybrid` is the fraction of cells expressing two or more mutually exclusive lineages.
 
 | Dataset | Method | Cells | Assigned | Cyto F1 | Membrane F1 | Median IoU | MECR | Hybrid | Time (s) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Xenium breast (283k tx, 1,839 nuclei) | 10x stain ref | 1,939 | 0.919 | — | — | 1.000 | 0.0244 | 0.227 | — |
-|  | Voronoi 5 µm | 1,839 | 0.987 | 0.687 | — | 0.743 | 0.0282 | 0.263 | 0.07 |
-|  | SEPTUM | 1,834 | 0.968 | 0.687 | — | 0.747 | 0.0261 | 0.234 | 2.29 |
-|  | ProSeg 3.2.0 | 1,839 | 0.825 | 0.471 | — | 0.440 | 0.0281 | 0.132 | 38.78 |
-|  | ProSeg 3.2.0 (no diff.) | 1,839 | 0.721 | 0.503 | — | 0.512 | 0.0248 | 0.104 | 32.86 |
-|  | Baysor 0.9.0 (conf 0.8) | 2,251 | 0.996 | 0.482 | — | 0.597 | 0.0217 | 0.219 | 8.73 |
+| | Voronoi 5 µm | 1,839 | 0.987 | 0.687 | — | 0.743 | 0.0282 | 0.263 | 0.07 |
+| | SEPTUM | 1,835 | 0.981 | 0.681 | — | 0.739 | 0.0265 | 0.226 | 2.43 |
+| | ProSeg 3.2.0 | 1,839 | 0.825 | 0.471 | — | 0.440 | 0.0281 | 0.132 | 38.78 |
+| | ProSeg 3.2.0 (no diff.) | 1,839 | 0.721 | 0.503 | — | 0.512 | 0.0248 | 0.104 | 32.86 |
+| | Baysor 0.9.0 (conf 0.8) | 2,251 | 0.996 | 0.482 | — | 0.597 | 0.0217 | 0.219 | 8.73 |
 | Xenium ovary (174k tx, 622 nuclei) | 10x stain ref | 623 | 0.906 | — | — | 1.000 | 0.0874 | 0.730 | — |
-|  | Voronoi 5 µm | 622 | 0.984 | 0.766 | 0.460 | 0.810 | 0.0947 | 0.767 | 0.04 |
-|  | SEPTUM | 622 | 0.905 | 0.739 | 0.516 | 0.787 | 0.0784 | 0.707 | 1.72 |
-|  | ProSeg 3.2.0 | 622 | 0.784 | 0.487 | 0.327 | 0.415 | 0.0837 | 0.481 | 25.12 |
-|  | ProSeg 3.2.0 (no diff.) | 622 | 0.716 | 0.555 | 0.382 | 0.531 | 0.0692 | 0.297 | 16.83 |
-|  | Baysor 0.9.0 (conf 0.8) | 1,125 | 0.997 | 0.462 | 0.305 | 0.636 | 0.0563 | 0.504 | 5.26 |
+| | Voronoi 5 µm | 622 | 0.984 | 0.766 | 0.460 | 0.810 | 0.0947 | 0.767 | 0.04 |
+| | SEPTUM | 627 | 0.940 | 0.737 | 0.489 | 0.785 | 0.0773 | 0.687 | 2.03 |
+| | ProSeg 3.2.0 | 622 | 0.784 | 0.487 | 0.327 | 0.415 | 0.0837 | 0.481 | 25.12 |
+| | ProSeg 3.2.0 (no diff.) | 622 | 0.716 | 0.555 | 0.382 | 0.531 | 0.0692 | 0.297 | 16.83 |
+| | Baysor 0.9.0 (conf 0.8) | 1,125 | 0.997 | 0.462 | 0.305 | 0.636 | 0.0563 | 0.504 | 5.26 |
 | Xenium pancreas (266k tx, 5,045 nuclei) | 10x stain ref | 5,338 | 0.770 | — | — | 1.000 | 0.0376 | 0.600 | — |
-|  | Voronoi 5 µm | 5,045 | 0.893 | 0.627 | — | 0.650 | 0.0446 | 0.656 | 0.04 |
-|  | SEPTUM | 4,949 | 0.891 | 0.619 | — | 0.650 | 0.0426 | 0.638 | 3.81 |
-|  | ProSeg 3.2.0 | 5,042 | 0.815 | 0.461 | — | 0.390 | 0.0277 | 0.528 | 57.44 |
-|  | Baysor 0.9.0 (conf 0.8) | 6,143 | 0.986 | 0.465 | — | 0.538 | 0.0400 | 0.524 | 10.33 |
+| | Voronoi 5 µm | 5,045 | 0.893 | 0.627 | — | 0.650 | 0.0446 | 0.656 | 0.04 |
+| | SEPTUM | 5,058 | 0.910 | 0.586 | — | 0.621 | 0.0420 | 0.619 | 4.05 |
+| | ProSeg 3.2.0 | 5,042 | 0.815 | 0.461 | — | 0.390 | 0.0277 | 0.528 | 57.44 |
+| | Baysor 0.9.0 (conf 0.8) | 6,143 | 0.986 | 0.465 | — | 0.538 | 0.0400 | 0.524 | 10.33 |
 
-On the 1.04M-transcript Xenium breast full FOV (7,011 nuclei), SEPTUM ran in 8.1 s (Cyto F1 0.677, IoU 0.738, MECR 0.0401), beating 5 µm Voronoi (0.675, IoU 0.734), Baysor 0.9.0 (0.459, 37.8 s), and ProSeg 3.2.0 (0.498, 100.9 s).
+On the 1.04M-transcript Xenium breast full FOV (7,011 nuclei), SEPTUM ran in 9.3 s on 16 CPU threads (Cyto F1 0.665, IoU 0.727, MECR 0.0421, Hybrid 0.287), versus 37.8 s for Baysor 0.9.0 conf 0.8 (Cyto F1 0.459, 10,592 cells) and 100.9 s for ProSeg 3.2.0 (Cyto F1 0.498).
 
-Without nuclei, SEPTUM assigns 33.0% on breast ROI (Cyto F1 0.301), 23.8% on ovary (Cyto F1 0.230), and 79.0% on pancreas (Cyto F1 0.365).
+On the same 1.04M dataset, SEPTUM's optional FP64 CUDA backend (NVIDIA H100 80GB) ran in 11.9 s; `backend="auto"` selects CPU when the C++20 extension is compiled.
 
-On unstained ROIs without nuclei it assigns 47.2% on breast Rep1, 85.4% on mouse brain, and 8.0% UMI fraction on a tiny 2 µm Visium HD patch.
+Without nuclei (stain-free mode), SEPTUM assigns 12.3% on breast ROI (Cyto F1 0.141), 5.8% on ovary (Cyto F1 0.064), 34.8% on breast Rep1 ROI, 74.1% on pancreas ROI (Cyto F1 0.303), 74.0% on mouse brain ROI, and 36.0% UMI fraction on a tiny 2 µm Visium HD patch (all converged).
 
-### New sealed blind holdout (16 CPU threads)
+### New untouched blind holdout (16 CPU threads)
 
-Locked SEPTUM v0.3.0 was evaluated once on four newly sealed untouched tissues (CosMx FOV 20–22 at 0.18 µm/px, two disjoint 5,000-gene Xenium Prime lymph node regions, and 5,000-gene Xenium Prime ovary). All runs converged cleanly with 0 NaNs.
+Locked SEPTUM v0.2.0 was evaluated once on four newly downloaded untouched tissues (CosMx FOV 15–17 at 0.18 µm/px, Xenium Colon P2, and 5,000-gene Xenium Prime Lung and Mouse Brain, the latter at 1,659 transcripts/nucleus). All runs converged cleanly with 0 NaNs.
 
-| Dataset | Tx (Genes) | Method | Cells | Assigned | Cyto F1 | Membrane F1 | Median IoU | MECR | Hybrid | Time (s) |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| CosMx lung FOV 20–22 | 2.81M (960) | Platform ref | 8,732 | 0.733 | — | — | 1.000 | 0.0749 | 0.570 | — |
-|  |  | Voronoi 5 µm | 8,059 | 0.825 | 0.614 | — | 0.753 | 0.0892 | 0.654 | 0.6 |
-|  |  | SEPTUM | 8,812 | 0.865 | 0.552 | — | 0.745 | 0.0797 | 0.597 | 34.4 |
-|  |  | ProSeg 3.2.0 | 8,018 | 0.813 | 0.418 | — | 0.484 | 0.0750 | 0.520 | 142.9 |
-| Xenium Prime lymph A | 1.45M (4,598) | Platform ref | 5,330 | 0.948 | — | — | 1.000 | 0.0421 | 0.164 | — |
-|  |  | Voronoi 5 µm | 5,247 | 0.999 | 0.707 | 0.631 | 0.768 | 0.0404 | 0.182 | 0.3 |
-|  |  | SEPTUM | 5,240 | 0.948 | 0.700 | 0.648 | 0.771 | 0.0370 | 0.134 | 12.0 |
-|  |  | ProSeg 3.2.0 | 5,238 | 0.817 | 0.434 | 0.401 | 0.366 | 0.0295 | 0.102 | 115.2 |
-|  |  | Baysor 0.9.0 | 21,658 | 0.997 | 0.357 | 0.364 | 0.574 | 0.0123 | 0.013 | 53.5 |
-| Xenium Prime lymph B | 1.77M (4,619) | Platform ref | 6,692 | 0.951 | — | — | 1.000 | 0.0321 | 0.151 | — |
-|  |  | Voronoi 5 µm | 6,574 | 1.000 | 0.700 | 0.645 | 0.774 | 0.0343 | 0.168 | 0.4 |
-|  |  | SEPTUM | 6,576 | 0.954 | 0.698 | 0.662 | 0.777 | 0.0303 | 0.145 | 17.7 |
-|  |  | ProSeg 3.2.0 | 6,558 | 0.815 | 0.422 | 0.401 | 0.358 | 0.0257 | 0.098 | 138.9 |
-| Xenium Prime ovary | 846k (5,074) | Platform ref | 1,923 | 0.855 | — | — | 1.000 | 0.0250 | 0.031 | — |
-|  |  | Voronoi 5 µm | 1,851 | 0.938 | 0.679 | 0.511 | 0.737 | 0.0303 | 0.048 | 0.2 |
-|  |  | SEPTUM | 1,876 | 0.876 | 0.679 | 0.550 | 0.753 | 0.0243 | 0.025 | 7.4 |
-|  |  | ProSeg 3.2.0 | 1,842 | 0.660 | 0.451 | 0.346 | 0.382 | 0.0229 | 0.016 | 66.5 |
-|  |  | Baysor 0.9.0 | 7,090 | 0.989 | 0.279 | 0.243 | 0.575 | 0.0145 | 0.003 | 25.9 |
+| Dataset | Tx (Genes) | Method | Cells | Assigned | Cyto F1 | Median IoU | MECR | Hybrid | Time (s) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| CosMx lung FOV 15–17 | 3.30M (960) | Platform ref | 9,561 | 0.713 | — | 1.000 | 0.0787 | 0.598 | — |
+| | | Voronoi 5 µm | 8,760 | 0.793 | 0.622 | 0.720 | 0.0921 | 0.663 | 0.7 |
+| | | SEPTUM | 12,394 | 0.902 | 0.448 | 0.679 | 0.0634 | 0.519 | 50.7 |
+| | | ProSeg 3.2.0 | 8,636 | 0.802 | 0.388 | 0.399 | 0.0738 | 0.534 | 167.6 |
+| Xenium Colon P2 ROI | 423k (422) | Voronoi 5 µm | 2,490 | 0.823 | 0.680 | 0.737 | 0.0704 | 0.264 | 0.1 |
+| | | SEPTUM | 2,644 | 0.800 | 0.606 | 0.683 | 0.0592 | 0.210 | 4.5 |
+| | | ProSeg 3.2.0 | 2,484 | 0.638 | 0.430 | 0.353 | 0.0485 | 0.187 | 38.5 |
+| | | Baysor 0.9.0 | 5,381 | 0.991 | 0.335 | 0.604 | 0.0415 | 0.097 | 10.5 |
+| Xenium Colon P2 full | 50.6M (422) | Platform ref | 339,681 | 0.832 | — | 1.000 | 0.0582 | 0.126 | — |
+| | | Voronoi 5 µm | 324,580 | 0.897 | 0.677 | 0.744 | 0.0669 | 0.160 | 10.7 |
+| | | SEPTUM | 336,628 | 0.874 | 0.643 | 0.718 | 0.0582 | 0.131 | 680.4 |
+| Xenium Prime Lung ROI | 321k (5,001) | Voronoi 5 µm | 1,100 | 0.907 | 0.733 | 0.762 | 0.0306 | 0.117 | 0.1 |
+| | | SEPTUM | 1,314 | 0.869 | 0.665 | 0.768 | 0.0213 | 0.082 | 4.4 |
+| | | ProSeg 3.2.0 | 1,095 | 0.698 | 0.519 | 0.412 | 0.0193 | 0.077 | 63.1 |
+| | | Baysor 0.9.0 | 5,198 | 0.972 | 0.308 | 0.635 | 0.0098 | 0.008 | 8.5 |
+| Xenium Prime Brain ROI | 1.13M (4,876) | Voronoi 5 µm | 683 | 0.730 | 0.676 | 0.725 | 0.0800 | 0.531 | 0.2 |
+| | | SEPTUM | 1,323 | 0.742 | 0.601 | 0.812 | 0.0418 | 0.181 | 12.2 |
+| | | ProSeg 3.2.0 | 683 | 0.641 | 0.582 | 0.567 | 0.0456 | 0.249 | 75.5 |
+| | | Baysor 0.9.0 | 6,193 | 0.952 | 0.276 | 0.753 | 0.0250 | 0.036 | 29.6 |
 
-SEPTUM beats 5 µm Voronoi on membrane-only F1 in 3 of 3 stained Xenium Prime regions (+1.7 to +3.9 pp), median IoU in 3 of 4 regions, and MECR/hybrid in 4 of 4 (and beats the platform reference in 3 of 4). ProSeg 3.2.0 achieves lower MECR and hybrid rate in 4 of 4 at lower transcript recall and cytoplasm F1.
+On Prime Lung ROI, SEPTUM beats ProSeg 3.2.0 on membrane-only F1 (0.404 vs 0.266) and beats all incumbents on median IoU (0.768) while running 14.3× faster than ProSeg. On Prime Lung full (149.4M transcripts, 5,001 genes), the run reached 29.9 GB peak RSS and was stopped by a 3,600 s wall-time cap after Colon P2 50.6M finished.
 
 ### Prior-release regression and full-slide scaling (16 CPU threads)
 
-Earlier datasets (including the v0.1.0 and v0.2.0 holdouts, which are not blind to v0.3.0) plus full development slides are re-run below. Every tiled run converged cleanly (457 of 457 tiles total across all datasets, 0 NaNs). Membrane-only F1 is omitted for Prime mouse brain ROI where the membrane subset is degenerate (< 0.05 for all methods).
+The v0.1.0 holdout datasets are tracked separately in `benchmarks/summary_v010_regression.json` (plus full development slides in `summary_dev_and_scale.json`). Physical-radius `f_cov` fixed the dense 5,006-gene Skin retention drop, and every single tiled run converged (450 of 450 tiles total across all datasets).
 
-| Dataset | Tx | v0.2.0 Cyto F1 | v0.3.0 Cyto F1 | Voronoi 5 µm Cyto F1 | v0.3.0 Mem F1 / IoU | v0.3.0 MECR (Voronoi) | Time (s) | Tiles |
-|---|---:|---:|---:|---:|---|---|---:|---:|
-| CosMx lung FOV 1–3 | 3.38M | 0.605 | 0.663 | 0.675 | — / 0.812 | 0.0804 (0.0902) | 41.9 | 12/12 |
-| Prime prostate ROI | 373k | 0.582 | 0.625 | 0.656 | 0.536 / 0.713 | 0.0078 (0.0091) | 3.8 | 1 |
-| Prime prostate full | 53.3M | 0.580 | 0.636 | 0.650 | 0.507 / 0.741 | 0.0091 (0.0106) | 667.0 | 88/88 |
-| Prime skin ROI | 1.74M | 0.716 | 0.728 | 0.736 | 0.510 / 0.728 | 0.0184 (0.0190) | 22.1 | 4/4 |
-| Prime skin full | 63.1M | 0.665 | 0.710 | 0.719 | 0.506 / 0.743 | 0.0218 (0.0289) | 815.8 | 103/103 |
-| CosMx lung FOV 15–17 | 3.30M | 0.448 | 0.537 | 0.622 | — / 0.696 | 0.0772 (0.0921) | 41.6 | 3/3 |
-| Colon P2 ROI | 423k | 0.606 | 0.658 | 0.680 | — / 0.731 | 0.0636 (0.0704) | 3.9 | 1 |
-| Colon P2 full | 50.6M | 0.643 | 0.671 | 0.677 | — / 0.750 | 0.0604 (0.0669) | 612.9 | 119/119 |
-| Prime lung ROI | 321k | 0.665 | 0.709 | 0.733 | 0.442 / 0.782 | 0.0247 (0.0306) | 3.9 | 1 |
-| Prime mouse brain ROI | 1.13M | 0.601 | 0.741 | 0.676 | — / 0.829 | 0.0604 (0.0800) | 9.2 | 1 |
-| Pancreas full (dev) | 7.17M | 0.610 | 0.642 | 0.647 | — / 0.669 | 0.0359 (0.0377) | 105.2 | 18/18 |
-| Mouse brain full (dev) | 9.45M | — | — | — | — / — | 0.0856 (0.1154) | 94.4 | 23/23 |
-| Breast Rep1 full (dev) | 34.5M | — | — | — | — / — | 0.0604 (0.0696) | 365.2 | 80/80 |
+| Dataset | Tx | SEPTUM v0.1.0 Cyto F1 | SEPTUM v0.2.0 Cyto F1 | Voronoi 5 µm Cyto F1 | v0.2.0 Mem F1 / IoU | v0.2.0 Time (s) | Tiles |
+|---|---:|---:|---:|---:|---|---:|---:|
+| CosMx lung FOV 1–3 | 3.38M | 0.612 | 0.605 | 0.675 | — / 0.790 | 47.7 | 12/12 |
+| Prime Prostate ROI | 373k | 0.565 | 0.582 | 0.656 | 0.487 / 0.706 | 4.5 | 1 |
+| Prime Prostate full | 53.3M | 0.571 | 0.580 | 0.650 | 0.445 / 0.730 | 746.7 | 88/88 |
+| Prime Skin ROI | 1.74M | 0.464 | 0.716 | 0.736 | 0.461 / 0.725 | 25.4 | 4/4 |
+| Prime Skin full | 63.1M | 0.503 | 0.665 | 0.719 | 0.444 / 0.730 | 983.0 | 103/103 |
+| Pancreas full (dev) | 7.17M | 0.618 | 0.610 | 0.647 | — / 0.642 | 120.4 | 18/18 |
+| Mouse brain full (dev) | 9.45M | — | — | — | — / — | 110.9 | 23/23 |
+| Breast Rep1 full (dev) | 34.5M | — | — | — | — / — | 405.5 | 80/80 |
 
-On the 34.5M Breast Rep1 slide, Chromium-calibrated MECR O/E falls from 0.651 (10x default) and 0.509 (Voronoi 5 µm) to 0.452 in 365.2 s (up slightly from 0.432 in v0.2.0).
+On the 34.5M Breast Rep1 slide, Chromium-calibrated MECR O/E falls from 0.651 (10x default) and 0.509 (Voronoi 5 µm) to 0.432 (v0.2.0).
 
-On the 344k Breast ROI, downstream MERIDIAN 2D embeddings show hybrid fraction 52.7% (1,984 cells, silhouette 0.100) versus 79.8% for 10x default (silhouette 0.108) and 48.1% for ProSeg 3.2.0 (silhouette 0.154).
+On the two unstained ROIs, v0.2.0 trades slightly lower retention and higher MECR/hybrid rate against v0.1.0 for tighter noise control, dense-panel accuracy, and convergence.
 
-### Empirical tempering tradeoff (v0.3.0 vs v0.2.0)
+Breast Rep1 ROI moves from 2,948 to 2,329 cells (0.728 to 0.715 assigned, MECR 0.0495 to 0.0517, hybrid 0.346 to 0.427); Mouse Brain ROI moves from 3,337 to 2,436 cells (0.763 to 0.749, MECR 0.0607 to 0.0697, hybrid 0.371 to 0.469).
 
-Version 0.3.0 introduces two empirical constants—half-power gene LLR tempering (0.5) and a local-background divisor of √e (replacing e)—alongside expression-gated local-contrast seeding. The table below lists both gains and measured tradeoffs against v0.2.0 and untempered (1.0) likelihoods.
-
-| Metric | v0.2.0 | v0.3.0 (0.5, √e) | v0.3.0 (1.0) | Notes |
-|---|---:|---:|---:|---|
-| Synthetic S4 prior F1 / bg recall | 0.964 / 0.710 | 0.951 / 0.642 | 0.965 / 0.734 | 1.0 leads on conditionally i.i.d. synthetic truth |
-| Synthetic S9 4× shift F1 / bg recall | 0.962 / 0.726 | 0.950 / 0.643 | 0.964 / 0.762 | 1.0 leads on conditionally i.i.d. synthetic truth |
-| Breast ROI cyto F1 / MECR | 0.681 / 0.0265 | 0.687 / 0.0261 | 0.681 / 0.0266 | 0.5 ties 5 µm Voronoi (0.687) at lower MECR |
-| Pancreas ROI cyto F1 / MECR | 0.586 / 0.0420 | 0.619 / 0.0426 | 0.599 / 0.0399 | 0.5 gains +2.0 pp stain F1; 1.0 has lower MECR |
-| Breast Rep1 ROI cells / assigned / MECR | 2,329 / 0.715 / 0.0517 | 2,100 / 0.661 / 0.0567 | 2,086 / 0.692 / 0.0538 | Tradeoff vs v0.2.0 on unstained tissue |
-| Mouse brain ROI cells / assigned / MECR | 2,436 / 0.749 / 0.0697 | 2,240 / 0.690 / 0.0748 | 2,198 / 0.761 / 0.0765 | Tradeoff vs v0.2.0 on unstained tissue |
-| Packed 84% OOS recovery (of 20, 2 seeds) | 16, 16 | 13, 10 | 8, 8 | 0.5 improves packed nucleus-less recovery |
-| Earlier held-out ROIs (mean of 4) | 0.580 | 0.661 | — | +8.1 pp mean (+14.0 pp on Prime mouse brain) |
+On the 344k Breast ROI, downstream MERIDIAN 2D embeddings cut hybrid fraction from 79.8% (10x default, silhouette 0.108) to 43.9% (SEPTUM v0.2.0, silhouette 0.130), compared with 48.1% for ProSeg 3.2.0 (silhouette 0.154).
 
 ![SEPTUM blind holdout, megascale, and downstream biology](figures/plate2_scale_blind_and_biology.png)
 
 ### Null calibration and stress tests
 
-- **137 of 137 noise inputs = 0 cells:** 0 false cells across 3 homogeneous Poisson nulls, 7 inhomogeneous N = 40,000 nulls, 10 extended nulls (including 1×→4× sharp steps, sinusoidal stripes, checkerboard, Gaussian cloud + fake nuclei, and 1.4M Poisson), 4 optical re-detection nulls (up to 100% paired at d = 0.5), 20 depth-preserving and rising-depth Poisson redraws, 2D square lattices, a combined two-zone density step, and 90 small-N seeds. Baysor 0.9.0 (`-s 6.0`) assigns 99.98% (944 fake cells) on the 2D Poisson null; ProSeg requires prior segmentation.
-- **Mixed tissue and synthetic morphology:** On 60 packed mixed-shape cells, SEPTUM scores macro F1 0.951 prior (vs Baysor 0.946, ProSeg 0.926, Voronoi 0.904) and 0.939 stain-free, with 3D stacked ARI 1.000, 4× shift ARI 0.962, and corrupted-prior ARI 0.912. Adjacent pure noise beside tissue assigns 0.0%–0.6% with prior and 0.6%–9.3% stain-free.
-- **Controls and out-of-section cells:** Negative-control probes on breast are rejected 1.55× more often than real genes (4.9% vs 3.2%, down from 4.05× in v0.2.0 due to 0.5 tempering). Small prior cells (12–30 tx) recover 100% in dense tissue, rich 700–1,500-tx/cell prior cells recover F1 0.95–0.97, and out-of-section nucleus-less cells recover 18–20/20 down to 0.3×–0.5× density (27% coverage), 19–20/20 (46%–66%), and 10–15/20 (84% touching hex grids).
+- **Homogeneous, smooth, and extreme nulls (18 of 20 = 0 cells):** 0.0% assigned on 2D/3D/fake-prior Poisson, 7 inhomogeneous N = 40,000 nulls (1×→6× ramp, Gaussian bump, pure Gaussian, heavy-tailed t₃, flat two-zone, smooth gradient, ramp + fake nuclei), and 8 extended nulls (1×→50× exponential ramp, flat disc, 25 holes, 50-unit checkerboard, G = 8, G = 5,000, curved Gaussian cloud with random-transcript-centered fake nuclei, and 1.4M-transcript Poisson), plus 0/90 seeds at N = 300, 1,000, and 5,000 (G = 50). Baysor 0.9.0 (`-s 6.0`) assigns 99.98% (944 fake cells) on the 2D Poisson null; ProSeg requires prior segmentation.
+- **Mixed tissue and synthetic morphology:** On 60 packed mixed-shape cells, SEPTUM scores macro F1 0.964 prior (vs Baysor 0.946, ProSeg 0.926, Voronoi 0.904) and 0.952 stain-free, with 3D stacked ARI 1.000 and 4× compartment-shift ARI 0.972. Adjacent pure-noise regions beside tissue assign 0.0%–0.2% with prior (0–2 false cells) and 0.1%–3.4% stain-free.
+- **Negative controls and small/out-of-section cells:** Negative-control probes on breast are rejected 4.05× more often than real genes (8.02% vs 1.98%). Small prior-anchored cells (12–30 transcripts) recover 100% inside dense tissue (400–1,200 transcripts/cell), and out-of-section cytoplasm-only cells recover 20/20 across 1.0×–5.5× nuclear-density enrichment when their own areal density matches perinuclear cytoplasm.
 
 ## Known limitations
 
-- **Unstained ROI and specificity tradeoffs vs v0.2.0:** On breast Rep1 and mouse brain ROIs without membrane truth, v0.3.0 retains 5–6 pp fewer transcripts with slightly higher MECR and hybrid rate than v0.2.0 (see table above), and hybrid rate rose on 9 of 10 re-run earlier tissues alongside +4 to +14 pp higher cytoplasm F1.
-- **Voronoi 5 µm on all-cell cytoplasm F1:** SEPTUM beats 5 µm Voronoi on 7 of 8 membrane-only F1 comparisons, 14 of 19 median IoU comparisons, 23 of 23 MECR comparisons, breast full FOV (0.677 vs 0.675), and Prime mouse brain (0.741 vs 0.676), while 5 µm Voronoi still edges all-cell cytoplasm F1 on CosMx and several confluent tissues by 0.2–8.5 pp (Prime ovary is a 0.679 tie).
-- **Stain-free fallback:** Supply nuclear priors when DAPI is available. Stain-free cytoplasm F1 is 0.23–0.37 on real stained ROIs (1.2–3.6× over v0.2.0), tiny Visium HD crops assign 8.0% UMI, enclosed tissue-density noise pockets assign 85.7%–91.9% stain-free (2.1%–7.0% with prior), and rich uniform-disc cells (≥ 700 tx/cell) without nuclei can return 0 cells.
-- **Cell-scale non-Poisson patterns and tiny panels:** Rotated period-20/40 stripes, hard on/off bands, 900 radius-5 holes, and thin filaments trigger the stain-free null (34%–69%), and tiny panels (G = 3–15) trigger ~10%–20% of Poisson seeds at ≤ 1.7% assigned. Binned-grid row order is exact stain-free and matched 35/36 with nuclei (worst-case 0.01% flip). Grids with > 20 entries per identical coordinate are out of scope.
-- **Optional CUDA backend:** `cuda_backend.py` runs in FP64 via PyTorch-CUDA; CPU C++20/OpenMP is already faster at 16 threads (8.1 s vs 11.1 s on H100 at 1.04M transcripts using the identical `cuda_backend.py`), and `backend="auto"` selects CPU whenever compiled.
+- **Voronoi 5 µm on all-cell cytoplasm F1:** Because SEPTUM retains unanchored cytoplasmic pockets and many reference cells are expanded or interior-stained, simple 5 µm Voronoi still leads on all-cell cytoplasm F1 by roughly 0.6–7 pp across stained ROIs (and wider on sparse CosMx FOV 15–17). SEPTUM leads on pure membrane-only F1 in ovary and skin ROI (0.461 vs 0.434; full skin 0.444 vs 0.468), beats ProSeg and Baysor on cytoplasm F1 everywhere, leads IoU on prostate, skin, Prime lung, and Prime brain, and cuts MECR and hybrids.
+- **Sparse unanchored cells:** With trusted nuclei, out-of-section cytoplasm-only cells sparser than roughly 0.7× perinuclear cytoplasm fall below the cytoplasmic-annulus threshold (14–15/20 at 0.7×, 0/20 at 0.5× or 0.35× under 2.3× nuclear density; stain-free recovers 20/20 across all four).
+- **Stain-free accuracy on confluent tissue:** Supply nuclear priors whenever DAPI is available; stain-free mode lifts assigned fraction over v0.1.0 (6%–74% across real ROIs) but still shows modest cytoplasm F1 (0.06–0.30) on real stained tissues.
+- **Unanchored cell counts:** On tissues with abundant anucleate cytoplasm or neuropil (e.g., Prime mouse brain ROI: 1,323 cells from 683 nuclei; CosMx FOV 15–17: 12,394 from 8,760), unanchored pockets lower raw hybrid rates relative to nucleus-count-preserving methods.
+- **Discontinuities, re-detections, and dense bins:** Sharp density steps (1×→4×) and sinusoidal stripes assign 2.1% and 1.4% (up to ~6.4% on alternate seeds); enclosed noise pockets inside tissue assign 0.9%–2.0% with prior and 46%–54% stain-free; sub-cell optical re-detection assigns 0% at ≤ 5%, 6%–8% at 20% random-gene, 14%–22% at 10%–20% same-gene, and 32% when 100% paired (deduplicate optical duplicates upstream); grids with > 20 entries per identical coordinate are out of scope.
+- **Wall-time on 150M-transcript slides:** Full-slide throughput is ~0.06–0.09M transcripts/s on 16 CPU threads (a 149.4M Prime lung slide needs roughly 35–45 min).
 
 ## Documentation
 

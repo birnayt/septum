@@ -237,7 +237,7 @@ class CudaKernels:
             m_comp_i = torch.where(in_exp, mng_i, mcg_i)
             p_cg = (theta_cg * m_comp_i) / torch.clamp(z_norm, min=eps)
             log_pbg_i = torch.log(torch.clamp(t_pbg[t_g], min=eps)).unsqueeze(1)
-            term_gene = 0.5 * t_w.unsqueeze(1) * (torch.log(torch.clamp(p_cg, min=eps)) - log_pbg_i)
+            term_gene = t_w.unsqueeze(1) * (torch.log(torch.clamp(p_cg, min=eps)) - log_pbg_i)
         else:
             term_gene = 0.0
 
