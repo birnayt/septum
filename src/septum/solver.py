@@ -8,7 +8,10 @@ Multinomial gene model with regularized nuclear/cytoplasmic compartment shifts.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
+import threading
 import warnings
 from typing import Any
 
@@ -75,8 +78,53 @@ def _sigmoid_clamped(x: float) -> float:
 
 
 def _shell_log_r2(vals: np.ndarray, r0: float) -> np.ndarray:
-    """Compute shell log-mean-square statistic in main's exact operation order."""
+    """Compute shell log-mean-square statistic in the unchunked reference operation order."""
     return np.log(np.maximum(np.mean((vals / r0) ** 2, axis=1), 1e-12))
+
+
+def _run_chunked_pool(n: int, chunk: int, n_threads: int, fn) -> None:
+    """Run fn(s0, s1, q_workers) over disjoint slices with bounded in-flight memory.
+
+    When running in parallel, spawns a single ThreadPoolExecutor with q_workers=1
+    per subchunk (sub = max(1, chunk // nt)) to avoid nested SciPy/OpenMP thread-pool
+    respawns across chunks and keep glibc heap buffers warm.
+    """
+    if n <= 0:
+        return
+    nt_req = max(1, int(n_threads))
+    nt = min(nt_req, os.cpu_count() or nt_req)
+    if nt <= 1 or n <= chunk:
+        for s0 in range(0, n, chunk):
+            fn(s0, min(n, s0 + chunk), nt_req)
+        return
+    sub = max(1, chunk // nt)
+    n_workers = min(nt, (n + sub - 1) // sub)
+    next_idx = [0]
+    lock = threading.Lock()
+
+    def _worker() -> None:
+        while True:
+            with lock:
+                s0 = next_idx[0]
+                if s0 >= n:
+                    return
+                s1 = min(n, s0 + sub)
+                next_idx[0] = s1
+            try:
+                fn(s0, s1, 1)
+            except BaseException:
+                with lock:
+                    next_idx[0] = n
+                raise
+
+    with ThreadPoolExecutor(max_workers=n_workers) as ex:
+        futs = [ex.submit(_worker) for _ in range(n_workers)]
+        try:
+            for fut in futs:
+                fut.result()
+        finally:
+            with lock:
+                next_idx[0] = n
 
 
 def _query_knn_with_shell_buf_chunked(
@@ -90,8 +138,8 @@ def _query_knn_with_shell_buf_chunked(
 
     Retains the first k_out+1 distance/index columns plus only the big-shell
     distance tail beyond k_out so shell log-mean-square statistics can be
-    computed in main's exact operation order after r0 is known without a second
-    cKDTree query.
+    computed in the unchunked reference operation order after r0 is known
+    without a second cKDTree query.
     """
     n = pts.shape[0]
     d_out = np.empty((n, k_out + 1), dtype=np.float64)
@@ -103,15 +151,17 @@ def _query_knn_with_shell_buf_chunked(
     b_tail_start = max(b_lo, k_out + 1)
     b_raw = np.empty((n, b_hi - b_tail_start), dtype=np.float64) if b_hi > b_tail_start else None
     chunk = max(1, int(_KNN_CHUNK))
-    for s0 in range(0, n, chunk):
-        s1 = min(n, s0 + chunk)
-        dc, nnc = tree.query(pts[s0:s1], k=k_b_stat + 1, workers=n_threads)
+
+    def _run_chunk(s0: int, s1: int, q_workers: int) -> None:
+        dc, nnc = tree.query(pts[s0:s1], k=k_b_stat + 1, workers=q_workers)
         if dc.ndim == 1:
             dc, nnc = dc[:, None], nnc[:, None]
         d_out[s0:s1] = dc[:, : k_out + 1]
         nn_out[s0:s1] = nnc[:, : k_out + 1]
         if b_raw is not None:
             b_raw[s0:s1] = dc[:, b_tail_start:b_hi]
+
+    _run_chunked_pool(n, chunk, n_threads, _run_chunk)
     return d_out, nn_out, b_raw
 
 
@@ -121,8 +171,11 @@ def _compute_shell_log_r2_chunked(
     k_s_stat: int,
     k_b_stat: int,
     r0: float,
+    *,
+    n_threads: int = 1,
+    scale_d_out: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute shell log-mean-square statistics in bounded chunks in main's exact order."""
+    """Compute shell log-mean-square statistics in bounded chunks in the unchunked order."""
     n = d_out.shape[0]
     k_out_cols = d_out.shape[1]
     ys = np.empty(n, dtype=np.float64)
@@ -132,8 +185,8 @@ def _compute_shell_log_r2_chunked(
     b_lo = k_b_stat // 2 + 1
     b_hi = k_b_stat + 1
     chunk = max(1, int(_KNN_CHUNK))
-    for s0 in range(0, n, chunk):
-        s1 = min(n, s0 + chunk)
+
+    def _run_chunk(s0: int, s1: int, _q_workers: int) -> None:
         ys[s0:s1] = _shell_log_r2(d_out[s0:s1, s_lo:s_hi], r0)
         if b_raw is None:
             b_vals = d_out[s0:s1, b_lo:b_hi]
@@ -142,6 +195,10 @@ def _compute_shell_log_r2_chunked(
         else:
             b_vals = np.concatenate((d_out[s0:s1, b_lo:k_out_cols], b_raw[s0:s1]), axis=1)
         yb[s0:s1] = _shell_log_r2(b_vals, r0)
+        if scale_d_out:
+            d_out[s0:s1] /= r0
+
+    _run_chunked_pool(n, chunk, n_threads, _run_chunk)
     return ys, yb
 
 
@@ -907,9 +964,10 @@ def _segment_single(
             r0 = float(np.median(du_raw[:, ks_d]))
             if r0 <= 0.0:
                 r0 = span_xy / math.sqrt(float(n_sites))
-            ys_u, yb_u = _compute_shell_log_r2_chunked(du_raw, bu_raw, k_s_stat, k_b_stat, r0)
+            ys_u, yb_u = _compute_shell_log_r2_chunked(
+                du_raw, bu_raw, k_s_stat, k_b_stat, r0, n_threads=nt, scale_d_out=True
+            )
             del bu_raw
-            du_raw /= r0
             du_n = du_raw
             lam_u, log_lam_su = kernels.compute_density_and_smooth(du_n, nnu, w_site, ks_d, 1.0, nt)
             lam2 = np.ascontiguousarray(lam_u[site_inv], dtype=np.float64)
@@ -933,9 +991,10 @@ def _segment_single(
         if r0 <= 0.0:
             pos_rk = rk_raw[rk_raw > 0.0]
             r0 = float(np.median(pos_rk)) if pos_rk.size > 0 else span_xy / math.sqrt(float(n))
-        log_r2_s_n, log_r2_b_n = _compute_shell_log_r2_chunked(d2_raw, b2_raw, k_s_stat, k_b_stat, r0)
+        log_r2_s_n, log_r2_b_n = _compute_shell_log_r2_chunked(
+            d2_raw, b2_raw, k_s_stat, k_b_stat, r0, n_threads=nt, scale_d_out=True
+        )
         del b2_raw, rk_raw
-        d2_raw /= r0
         d2_n = d2_raw
         lam2, log_lam2_s = kernels.compute_density_and_smooth(d2_n, nn2, ws, k_d, 1.0, nt)
         rk_stat = np.ascontiguousarray(d2_n[:, k_d], dtype=np.float64)
@@ -1360,15 +1419,15 @@ def _segment_single(
     chunk_c = max(1, int(_KNN_CHUNK))
     empty_ad = np.empty((1, 1), dtype=np.float64)
     empty_ac = np.empty((1, 1), dtype=np.int32)
-    for s0 in range(0, n, chunk_c):
-        s1 = min(n, s0 + chunk_c)
-        cd_c, ci_c = cen_tree.query(coords[s0:s1], k=k_cand, workers=nt)
+
+    def _assemble_chunk(s0: int, s1: int, q_workers: int) -> None:
+        cd_c, ci_c = cen_tree.query(coords[s0:s1], k=k_cand, workers=q_workers)
         if k_cand == 1:
             cd_c, ci_c = cd_c[:, None], ci_c[:, None]
         cd_c = np.ascontiguousarray(cd_c, dtype=np.float64)
         cc_c = np.ascontiguousarray(ci_c + 1, dtype=np.int32)
         if has_anc:
-            ad_c, ai_c = anc_tree.query(coords[s0:s1], k=k_anc, workers=nt)
+            ad_c, ai_c = anc_tree.query(coords[s0:s1], k=k_anc, workers=q_workers)
             if k_anc == 1:
                 ad_c, ai_c = ad_c[:, None], ai_c[:, None]
             ad_c = np.ascontiguousarray(ad_c, dtype=np.float64)
@@ -1379,8 +1438,10 @@ def _segment_single(
             ad_c = empty_ad
             ac_c = empty_ac
         cand[s0:s1], d_surf[s0:s1], has_surf[s0:s1] = kernels.build_initial_candidates(
-            ad_c, ac_c, cd_c, cc_c, prior_c[s0:s1], k_cand, has_anc, nt
+            ad_c, ac_c, cd_c, cc_c, prior_c[s0:s1], k_cand, has_anc, q_workers
         )
+
+    _run_chunked_pool(n, chunk_c, nt, _assemble_chunk)
     del cen_tree, anc_tree, anc_labels
     if has_anc:
         del anc_mask, anc_pts
