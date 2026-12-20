@@ -74,43 +74,58 @@ def _sigmoid_clamped(x: float) -> float:
     return 1.0 / (1.0 + math.exp(-max(-50.0, min(50.0, x))))
 
 
-def _chunk_rms(vals: np.ndarray) -> np.ndarray:
-    """Overflow/underflow-safe row-wise RMS across kNN distances."""
-    mx = np.max(vals, axis=1)
-    safe = np.where(mx > 0.0, mx, 1.0)
-    scaled = vals / safe[:, None]
-    return np.where(mx > 0.0, mx * np.sqrt(np.mean(scaled * scaled, axis=1)), 0.0)
+def _shell_log_r2(vals: np.ndarray, r0: float) -> np.ndarray:
+    """Compute shell log-mean-square statistic in main's exact operation order."""
+    return np.log(np.maximum(np.mean((vals / r0) ** 2, axis=1), 1e-12))
 
 
-def _query_knn_and_shell_rms(
+def _query_knn_chunked(
+    tree: cKDTree,
     pts: np.ndarray,
-    k_g: int,
+    k_out: int,
+    k_query: int,
+    n_threads: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Query k_query+1 neighbors in bounded chunks, retaining only the first k_out+1 columns."""
+    n = pts.shape[0]
+    d_out = np.empty((n, k_out + 1), dtype=np.float64)
+    nn_out = np.empty((n, k_out + 1), dtype=np.int64)
+    chunk = max(1, int(_KNN_CHUNK))
+    for s0 in range(0, n, chunk):
+        s1 = min(n, s0 + chunk)
+        dc, nnc = tree.query(pts[s0:s1], k=k_query + 1, workers=n_threads)
+        if dc.ndim == 1:
+            dc, nnc = dc[:, None], nnc[:, None]
+        d_out[s0:s1] = dc[:, : k_out + 1]
+        nn_out[s0:s1] = nnc[:, : k_out + 1]
+    return d_out, nn_out
+
+
+def _query_shell_log_r2_chunked(
+    tree: cKDTree,
+    pts: np.ndarray,
     k_s_stat: int,
     k_b_stat: int,
+    r0: float,
     n_threads: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Query k_b_stat+1 neighbors in bounded chunks without retaining full (N, k_b_stat+1) arrays."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute shell log-mean-square statistics in bounded chunks in main's exact order."""
     n = pts.shape[0]
-    d_out = np.empty((n, k_g + 1), dtype=np.float64)
-    nn_out = np.empty((n, k_g + 1), dtype=np.int64)
-    rms_s = np.empty(n, dtype=np.float64)
-    rms_b = np.empty(n, dtype=np.float64)
+    ys = np.empty(n, dtype=np.float64)
+    yb = np.empty(n, dtype=np.float64)
     s_lo = k_s_stat // 2 + 1
     s_hi = k_s_stat + 1
     b_lo = k_b_stat // 2 + 1
     b_hi = k_b_stat + 1
-    tree = cKDTree(pts)
     chunk = max(1, int(_KNN_CHUNK))
     for s0 in range(0, n, chunk):
         s1 = min(n, s0 + chunk)
-        dc, nnc = tree.query(pts[s0:s1], k=k_b_stat + 1, workers=n_threads)
+        dc, _ = tree.query(pts[s0:s1], k=k_b_stat + 1, workers=n_threads)
         if dc.ndim == 1:
-            dc, nnc = dc[:, None], nnc[:, None]
-        d_out[s0:s1] = dc[:, : k_g + 1]
-        nn_out[s0:s1] = nnc[:, : k_g + 1]
-        rms_s[s0:s1] = _chunk_rms(dc[:, s_lo:s_hi])
-        rms_b[s0:s1] = _chunk_rms(dc[:, b_lo:b_hi])
-    return d_out, nn_out, rms_s, rms_b
+            dc = dc[:, None]
+        ys[s0:s1] = _shell_log_r2(dc[:, s_lo:s_hi], r0)
+        yb[s0:s1] = _shell_log_r2(dc[:, b_lo:b_hi], r0)
+    return ys, yb
 
 
 def _satterthwaite_upper_shape(k: int) -> float:
@@ -871,10 +886,13 @@ def _segment_single(
             ks_b = min(2 * ks_g, n_sites - 1)
             k_s_stat = min(max(2, ks_d // 2), ks_g)
             k_b_stat = ks_b
-            du_raw, nnu, rms_su, rms_bu = _query_knn_and_shell_rms(u_pts, ks_g, k_s_stat, k_b_stat, nt)
+            u_tree = cKDTree(u_pts)
+            du_raw, nnu = _query_knn_chunked(u_tree, u_pts, ks_g, k_b_stat, nt)
             r0 = float(np.median(du_raw[:, ks_d]))
             if r0 <= 0.0:
                 r0 = span_xy / math.sqrt(float(n_sites))
+            ys_u, yb_u = _query_shell_log_r2_chunked(u_tree, u_pts, k_s_stat, k_b_stat, r0, nt)
+            del u_tree
             du_raw /= r0
             du_n = du_raw
             lam_u, log_lam_su = kernels.compute_density_and_smooth(du_n, nnu, w_site, ks_d, 1.0, nt)
@@ -882,35 +900,34 @@ def _segment_single(
             log_lam2_s = np.ascontiguousarray(log_lam_su[site_inv], dtype=np.float64)
             rk_stat = np.ascontiguousarray(du_n[:, ks_d], dtype=np.float64)
             rk_stat_n = rk_stat[site_inv]
-            ys_u = 2.0 * np.log(np.maximum(rms_su / r0, 1e-6))
-            yb_u = 2.0 * np.log(np.maximum(rms_bu / r0, 1e-6))
             log_r2_s_n = np.ascontiguousarray(ys_u[site_inv], dtype=np.float64)
             log_r2_b_n = np.ascontiguousarray(yb_u[site_inv], dtype=np.float64)
             k_d_stat = ks_d
             n_stat = n_sites
-            del du_raw, du_n, nnu, rms_su, rms_bu, ys_u, yb_u, lam_u, log_lam_su, u_pts, site_inv, w_site
+            del du_raw, du_n, nnu, ys_u, yb_u, lam_u, log_lam_su, u_pts, site_inv, w_site
         else:
             has_dup_xy = False
 
     if not has_dup_xy:
         k_s_stat = min(max(2, k_d // 2), k_g)
         k_b_stat = min(2 * k_g, n - 1)
-        d2_raw, nn2, rms_s, rms_b = _query_knn_and_shell_rms(pts2_raw, k_g, k_s_stat, k_b_stat, nt)
+        p2_tree = cKDTree(pts2_raw)
+        d2_raw, nn2 = _query_knn_chunked(p2_tree, pts2_raw, k_g, k_b_stat, nt)
         rk_raw = d2_raw[:, k_d]
         r0 = float(np.median(rk_raw))
         if r0 <= 0.0:
             pos_rk = rk_raw[rk_raw > 0.0]
             r0 = float(np.median(pos_rk)) if pos_rk.size > 0 else span_xy / math.sqrt(float(n))
+        log_r2_s_n, log_r2_b_n = _query_shell_log_r2_chunked(p2_tree, pts2_raw, k_s_stat, k_b_stat, r0, nt)
+        del p2_tree, rk_raw
         d2_raw /= r0
         d2_n = d2_raw
         lam2, log_lam2_s = kernels.compute_density_and_smooth(d2_n, nn2, ws, k_d, 1.0, nt)
         rk_stat = np.ascontiguousarray(d2_n[:, k_d], dtype=np.float64)
         rk_stat_n = rk_stat
-        log_r2_s_n = np.ascontiguousarray(2.0 * np.log(np.maximum(rms_s / r0, 1e-6)), dtype=np.float64)
-        log_r2_b_n = np.ascontiguousarray(2.0 * np.log(np.maximum(rms_b / r0, 1e-6)), dtype=np.float64)
         k_d_stat = k_d
         n_stat = n
-        del d2_raw, rms_s, rms_b, rk_raw
+        del d2_raw
     else:
         d2_raw, nn2 = cKDTree(pts2_raw).query(pts2_raw, k=k_g + 1, workers=nt)
         nn2 = np.ascontiguousarray(nn2, dtype=np.int64)

@@ -1,7 +1,9 @@
 """Regression tests for chunked kNN queries and bounded peak memory in SEPTUM."""
 from __future__ import annotations
 
+import math
 import tracemalloc
+import warnings
 
 import numpy as np
 import pytest
@@ -12,49 +14,80 @@ from septum import solver as _solver
 from conftest import make_two_type_fixture
 
 
-def test_query_knn_and_shell_rms_matches_full_query_and_scales(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Chunked kNN + scaled shell RMS matches full (N, k_b+1) query including extreme scales and ties."""
+def test_query_knn_and_shell_log_r2_bit_exact_with_main(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Chunked kNN and shell log-r2 match main's unchunked formula bit-for-bit, including edge cases."""
     rng = np.random.default_rng(101)
     pts = rng.normal(size=(157, 2))
     # Inject 6 coincident points (k_s + 1) to exercise zero-distance shell entries
     pts[10:16] = pts[10]
 
-    assert np.array_equal(_solver._chunk_rms(np.zeros((3, 4), dtype=np.float64)), np.zeros(3))
+    # Exact edge semantics matching main (7b3947a)
+    expected_zero = np.log(np.full(3, 1e-12, dtype=np.float64))
+    assert np.array_equal(_solver._shell_log_r2(np.zeros((3, 4), dtype=np.float64), 1.0), expected_zero)
+
+    special = np.array(
+        [
+            [1.0, np.nan, 2.0, 3.0],
+            [1.0, np.inf, 2.0, 3.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    expected_special = np.array([np.nan, np.inf, 0.0], dtype=np.float64)
+    expected_special[2] = expected_zero[0]
+    assert np.array_equal(_solver._shell_log_r2(special, 2.0), expected_special, equal_nan=True)
+
+    empty = np.empty((3, 0), dtype=np.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        empty_got = _solver._shell_log_r2(empty, 1.0)
+    assert np.array_equal(empty_got, np.full(3, np.nan, dtype=np.float64), equal_nan=True)
 
     k_g, k_s, k_b = 20, 5, 40
     d_full, nn_full = cKDTree(pts).query(pts, k=k_b + 1, workers=1)
     r0 = float(np.median(d_full[:, 10]))
-    ref_ys = np.log(np.maximum(np.mean((d_full[:, k_s // 2 + 1 : k_s + 1] / r0) ** 2, axis=1), 1e-12))
-    ref_yb = np.log(np.maximum(np.mean((d_full[:, k_b // 2 + 1 : k_b + 1] / r0) ** 2, axis=1), 1e-12))
+    d_full_n = d_full / r0
+    ref_ys = np.log(np.maximum(np.mean(d_full_n[:, k_s // 2 + 1 : k_s + 1] ** 2, axis=1), 1e-12))
+    ref_yb = np.log(np.maximum(np.mean(d_full_n[:, k_b // 2 + 1 : k_b + 1] ** 2, axis=1), 1e-12))
 
     monkeypatch.setattr(_solver, "_KNN_CHUNK", 37)
-    d_out, nn_out, rms_s, rms_b = _solver._query_knn_and_shell_rms(pts, k_g, k_s, k_b, 2)
-    ys = 2.0 * np.log(np.maximum(rms_s / r0, 1e-6))
-    yb = 2.0 * np.log(np.maximum(rms_b / r0, 1e-6))
+    tree = cKDTree(pts)
+    d_out, nn_out = _solver._query_knn_chunked(tree, pts, k_g, k_b, 2)
+    ys, yb = _solver._query_shell_log_r2_chunked(tree, pts, k_s, k_b, r0, 2)
 
     assert np.array_equal(d_out, d_full[:, : k_g + 1])
     assert np.array_equal(nn_out, nn_full[:, : k_g + 1])
-    assert np.allclose(ys, ref_ys, rtol=1e-12, atol=1e-12)
-    assert np.allclose(yb, ref_yb, rtol=1e-12, atol=1e-12)
+    assert np.array_equal(ys, ref_ys)
+    assert np.array_equal(yb, ref_yb)
 
-    # Extreme underflow scale (1e-160)^2 underflows to subnormal/zero without row scaling.
-    # Test _chunk_rms directly at 1e-160 (avoiding SciPy cKDTree internal dx^2+dy^2 underflow).
-    sc_tiny = 1e-160
+    # Power-of-two extreme scale leaves (d / r0) strictly bit-exact against unscaled reference
+    sc_pow2 = math.ldexp(1.0, -530)
     s_slice = d_full[:, k_s // 2 + 1 : k_s + 1]
     b_slice = d_full[:, k_b // 2 + 1 : k_b + 1]
-    ys_tiny = 2.0 * np.log(np.maximum(_solver._chunk_rms(s_slice * sc_tiny) / (r0 * sc_tiny), 1e-6))
-    yb_tiny = 2.0 * np.log(np.maximum(_solver._chunk_rms(b_slice * sc_tiny) / (r0 * sc_tiny), 1e-6))
-    assert np.allclose(ys_tiny, ref_ys, rtol=1e-12, atol=1e-12)
-    assert np.allclose(yb_tiny, ref_yb, rtol=1e-12, atol=1e-12)
+    assert np.array_equal(_solver._shell_log_r2(s_slice * sc_pow2, r0 * sc_pow2), ref_ys)
+    assert np.array_equal(_solver._shell_log_r2(b_slice * sc_pow2, r0 * sc_pow2), ref_yb)
 
-    # Through cKDTree at 1e-100 (safe in cKDTree, still exact with chunked RMS)
+    # Non-power-of-two extreme scale matches main's divide-full-then-slice formula bit-for-bit
+    sc_tiny = 1e-160
+    d_tiny_n = (d_full * sc_tiny) / (r0 * sc_tiny)
+    ref_ys_tiny = np.log(np.maximum(np.mean(d_tiny_n[:, k_s // 2 + 1 : k_s + 1] ** 2, axis=1), 1e-12))
+    ref_yb_tiny = np.log(np.maximum(np.mean(d_tiny_n[:, k_b // 2 + 1 : k_b + 1] ** 2, axis=1), 1e-12))
+    assert np.array_equal(_solver._shell_log_r2(s_slice * sc_tiny, r0 * sc_tiny), ref_ys_tiny)
+    assert np.array_equal(_solver._shell_log_r2(b_slice * sc_tiny, r0 * sc_tiny), ref_yb_tiny)
+
+    # Through cKDTree at 1e-100, matches unchunked cKDTree + main's exact formula bit-for-bit
     sc = 1e-100
-    _, _, rms_s_c, rms_b_c = _solver._query_knn_and_shell_rms(pts * sc, k_g, k_s, k_b, 1)
-    assert np.allclose(2.0 * np.log(np.maximum(rms_s_c / (r0 * sc), 1e-6)), ref_ys, rtol=1e-12, atol=1e-12)
-    assert np.allclose(2.0 * np.log(np.maximum(rms_b_c / (r0 * sc), 1e-6)), ref_yb, rtol=1e-12, atol=1e-12)
+    pts_sc = pts * sc
+    d_full_sc, _ = cKDTree(pts_sc).query(pts_sc, k=k_b + 1, workers=1)
+    d_full_sc_n = d_full_sc / (r0 * sc)
+    ref_ys_sc = np.log(np.maximum(np.mean(d_full_sc_n[:, k_s // 2 + 1 : k_s + 1] ** 2, axis=1), 1e-12))
+    ref_yb_sc = np.log(np.maximum(np.mean(d_full_sc_n[:, k_b // 2 + 1 : k_b + 1] ** 2, axis=1), 1e-12))
+    ys_c, yb_c = _solver._query_shell_log_r2_chunked(cKDTree(pts_sc), pts_sc, k_s, k_b, r0 * sc, 1)
+    assert np.array_equal(ys_c, ref_ys_sc)
+    assert np.array_equal(yb_c, ref_yb_sc)
 
 
-@pytest.mark.parametrize("mode", ["2d_prior", "2d_sf", "3d_prior", "dup_xy"])
+@pytest.mark.parametrize("mode", ["2d_prior", "2d_sf", "3d_prior", "dup_xy", "3d_dup_xy"])
 def test_chunked_paths_bit_exact_across_chunk_sizes(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     """Chunking kNN and initial candidate assembly leaves outputs bit-identical."""
     x, y, g, pr, _, _ = make_two_type_fixture(seed=73, n_cells=10, tx_per_cell=60, G=24)
@@ -64,28 +97,66 @@ def test_chunked_paths_bit_exact_across_chunk_sizes(monkeypatch: pytest.MonkeyPa
     elif mode == "3d_prior":
         rng = np.random.default_rng(74)
         z = np.where(pr % 2 == 0, 2.0, 12.0) + rng.normal(0.0, 0.8, size=len(x))
-    elif mode == "dup_xy":
+    elif mode in ("dup_xy", "3d_dup_xy"):
         x = np.round(x / 1.0) * 1.0
         y = np.round(y / 1.0) * 1.0
-        pr = None
-        assert len(np.unique(np.column_stack([x, y]), axis=0)) < len(x)
+        if mode == "dup_xy":
+            pr = None
+        else:
+            rng = np.random.default_rng(75)
+            z = np.where(pr % 2 == 0, 2.0, 12.0) + rng.normal(0.0, 0.8, size=len(x))
+        assert 3 <= len(np.unique(np.column_stack([x, y]), axis=0)) < len(x)
 
+    seen_rows: list[int] = []
+    orig_query = _solver._query_knn_chunked
+
+    def _spy_query(tree, pts, k_out, k_query, n_threads):
+        seen_rows.append(pts.shape[0])
+        return orig_query(tree, pts, k_out, k_query, n_threads)
+
+    monkeypatch.setattr(_solver, "_query_knn_chunked", _spy_query)
     monkeypatch.setattr(_solver, "_KNN_CHUNK", 100_000)
     r_big = septum.segment(x, y, g, z=z, prior_cell_id=pr, backend="cpu", n_threads=2)
 
     monkeypatch.setattr(_solver, "_KNN_CHUNK", 53)
     r_small = septum.segment(x, y, g, z=z, prior_cell_id=pr, backend="cpu", n_threads=2)
 
-    if mode == "3d_prior":
+    if mode in ("3d_prior", "3d_dup_xy"):
         assert r_small.diagnostics["dim"] == 3
+    if mode in ("dup_xy", "3d_dup_xy"):
+        assert all(nrows < len(x) for nrows in seen_rows)
 
     assert np.array_equal(r_big.cell_id, r_small.cell_id)
     assert np.array_equal(r_big.posterior, r_small.posterior)
     assert r_small.diagnostics["nan_count"] == 0
 
 
+def test_edge_paths_no_unbound_local_on_deletes() -> None:
+    """Minimal and fallback paths (n=3, n_sites<3, no prior, single gene) execute cleanly."""
+    # n=3 with dup xy forcing n_sites=2 (< 3) fallback to the main 2D else branch
+    x_dup = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    y_dup = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    g_dup = np.array([0, 0, 0], dtype=np.int32)
+    r_dup = septum.segment(x_dup, y_dup, g_dup, backend="cpu", n_threads=1)
+    assert r_dup.diagnostics["n_tx"] == 3
+    assert "r0" in r_dup.diagnostics
+    assert r_dup.diagnostics["n_prior_cells"] == 0
+    assert r_dup.diagnostics["nan_count"] == 0
+
+    # n=3 with distinct xy, single gene, and prior covering all rows
+    x3 = np.array([0.0, 1.0, 2.0], dtype=np.float64)
+    y3 = np.array([0.0, 0.5, 0.0], dtype=np.float64)
+    g3 = np.array([0, 0, 0], dtype=np.int32)
+    pr3 = np.array([1, 1, 1], dtype=np.int64)
+    r3 = septum.segment(x3, y3, g3, prior_cell_id=pr3, backend="cpu", n_threads=1)
+    assert r3.diagnostics["n_tx"] == 3
+    assert "r0" in r3.diagnostics
+    assert r3.diagnostics["n_prior_cells"] == 1
+    assert r3.diagnostics["nan_count"] == 0
+
+
 def test_peak_traced_memory_drops_without_full_knn_buffers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Peak Python/NumPy traced memory avoids retaining full (N, 41) and (N, 64) kNN matrices."""
+    """Peak Python/NumPy tracemalloc avoids retaining full (N, 41) + (N, 21) + (N, 64) kNN matrices."""
     if _solver._cpp_mod is None:
         pytest.skip("Compiled C++20 extension required for 40k-transcript memory benchmark")
     rng = np.random.default_rng(89)
@@ -107,6 +178,7 @@ def test_peak_traced_memory_drops_without_full_knn_buffers(monkeypatch: pytest.M
     g = np.concatenate(gs)
     pr = np.concatenate(prs)
     n = len(x)
+    # raising=False lets this behavioral memory test fail on peak RSS against unmodified septum==0.3.0
     monkeypatch.setattr(_solver, "_KNN_CHUNK", 1024, raising=False)
     tracemalloc.start()
     try:
@@ -115,5 +187,7 @@ def test_peak_traced_memory_drops_without_full_knn_buffers(monkeypatch: pytest.M
     finally:
         tracemalloc.stop()
     assert r.n_cells >= 360
-    # Unchunked v0.3.0 retains (N, 41) + (N, 21) + (N, 64) kNN matrices (~4,312 B/tx at N=40,000 vs ~1,695 B/tx).
-    assert peak < 2_500 * n, f"peak traced memory too high: {peak / n:.1f} B/tx"
+    # tracemalloc covers Python/NumPy heap (not C++ std::vector or cKDTree C allocations).
+    # Unchunked v0.3.0 retains (N, 41) + (N, 21) + (N, 64) kNN matrices (~4,311 B/tx at N=40,000 vs ~1,702 B/tx).
+    # Keep a wide margin across Python/NumPy runner versions while still failing on unchunked v0.3.0.
+    assert peak < 3_000 * n, f"peak traced memory too high: {peak / n:.1f} B/tx"
