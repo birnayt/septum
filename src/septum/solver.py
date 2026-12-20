@@ -147,7 +147,7 @@ def _canonicalize_prior_ids(
 def _compute_prior_dm_significance(
     prior: np.ndarray, g: np.ndarray, w: np.ndarray, n_pr: int, n_genes: int
 ) -> tuple[float, float]:
-    """Cochran-Pearson Dirichlet-Multinomial overdispersion z-score and ICC of prior nuclei."""
+    """Kish-weighted Cochran-Pearson Dirichlet-Multinomial overdispersion z-score and ICC."""
     if n_pr < 2 or n_genes <= 1:
         return 0.0, 0.0
     pos = prior > 0
@@ -155,9 +155,12 @@ def _compute_prior_dm_significance(
     g_in = g[pos]
     c_in = (prior[pos] - 1).astype(np.int32)
     tot_w = float(np.sum(w_in))
-    if tot_w <= 2.0:
+    if tot_w <= 0.0:
         return 0.0, 0.0
     cnt_c = np.bincount(c_in, weights=w_in, minlength=n_pr)
+    w2_in = w_in * w_in
+    w2_c = np.bincount(c_in, weights=w2_in, minlength=n_pr)
+    tot_w2 = float(np.sum(w2_in))
     p_in = np.bincount(g_in, weights=w_in, minlength=n_genes) / tot_w
     keep_g = p_in > 0.0
     g_eff = int(np.sum(keep_g))
@@ -166,15 +169,80 @@ def _compute_prior_dm_significance(
     mat = sp.coo_matrix((w_in, (c_in, g_in)), shape=(n_pr, n_genes), dtype=np.float64).tocsr()
     inv_p = np.zeros(n_genes, dtype=np.float64)
     inv_p[keep_g] = 1.0 / p_in[keep_g]
-    s_obs = float(np.sum((mat.data * mat.data) * inv_p[mat.indices]) - np.sum(cnt_c * cnt_c))
-    e0 = float(g_eff - 1) * (tot_w - float(np.sum(cnt_c * cnt_c)) / tot_w)
-    denom = float(g_eff - 1) * float(np.sum(cnt_c * np.maximum(cnt_c - 1.0, 0.0)))
+    c2_sum = float(np.sum(cnt_c * cnt_c))
+    s_obs = float(np.sum((mat.data * mat.data) * inv_p[mat.indices]) - c2_sum)
+    e0 = float(g_eff - 1) * (tot_w2 - c2_sum * (tot_w2 / (tot_w * tot_w)))
+    denom = float(g_eff - 1) * float(np.sum(np.maximum(cnt_c * cnt_c - w2_c, 0.0)))
     if denom <= 0.0 or e0 <= 0.0:
         return 0.0, 0.0
     c_pos = int(np.sum(cnt_c > 0))
     df = max(1.0, float(c_pos - 1) * float(g_eff - 1))
     se = (e0 / df) * math.sqrt(2.0 * df)
     return (s_obs - e0) / max(se, _EPS), max(0.0, (s_obs - e0) / denom)
+
+
+def _compute_local_prior_dm_z(
+    prior: np.ndarray,
+    g: np.ndarray,
+    w: np.ndarray,
+    mx: np.ndarray,
+    my: np.ndarray,
+    eval_idx: np.ndarray,
+    n_pr: int,
+    n_genes: int,
+    k_loc: int,
+    n_threads: int,
+) -> np.ndarray:
+    """Exact chunked sparse-matmul Kish-weighted DM z-score on each nucleus's k_loc nearest nuclei."""
+    out = np.zeros(n_pr, dtype=np.float64)
+    if eval_idx.size == 0 or n_pr < 2 or n_genes <= 1 or k_loc < 2:
+        return out
+    pos = prior > 0
+    if not np.any(pos):
+        return out
+    w_in = w[pos]
+    g_in = g[pos]
+    c_in = (prior[pos] - 1).astype(np.int32)
+    X = sp.coo_matrix((w_in, (c_in, g_in)), shape=(n_pr, n_genes), dtype=np.float64).tocsr()
+    X.sum_duplicates()
+    X.eliminate_zeros()
+    X2 = X.multiply(X)
+    cnt_c = np.asarray(X.sum(axis=1), dtype=np.float64).ravel()
+    w2_c = np.bincount(c_in, weights=w_in * w_in, minlength=n_pr)
+    c2_c = cnt_c * cnt_c
+    pos_c = (cnt_c > 0.0).astype(np.float64)
+    cents = np.column_stack([mx, my])
+    k_q = min(int(k_loc), n_pr)
+    _, nn = cKDTree(cents).query(cents[eval_idx], k=k_q, workers=n_threads)
+    if k_q == 1:
+        nn = nn[:, None]
+    chunk = 256
+    for s0 in range(0, eval_idx.size, chunk):
+        s1 = min(s0 + chunk, eval_idx.size)
+        blk = nn[s0:s1]
+        m = blk.shape[0]
+        rows = np.repeat(np.arange(m, dtype=np.int32), k_q)
+        cols = blk.ravel().astype(np.int32)
+        A = sp.csr_matrix((np.ones(rows.size, dtype=np.float64), (rows, cols)), shape=(m, n_pr))
+        S1 = (A @ X).tocsr()
+        S2 = (A @ X2).tocsr()
+        S1.eliminate_zeros()
+        S1_inv = S1.copy()
+        S1_inv.data = 1.0 / np.maximum(S1_inv.data, _EPS)
+        tot_w = A @ cnt_c
+        tot_w2 = A @ w2_c
+        c2_sum = A @ c2_c
+        cp = A @ pos_c
+        ge = np.diff(S1.indptr).astype(np.float64)
+        rsum = np.asarray(S2.multiply(S1_inv).sum(axis=1), dtype=np.float64).ravel()
+        s_obs = tot_w * rsum - c2_sum
+        e0 = (ge - 1.0) * (tot_w2 - c2_sum * (tot_w2 / np.maximum(tot_w * tot_w, _EPS)))
+        df = np.maximum(1.0, (cp - 1.0) * np.maximum(ge - 1.0, 0.0))
+        valid = (ge > 1.0) & (cp > 1.0) & (tot_w > 0.0) & (e0 > 0.0)
+        if np.any(valid):
+            se = (e0[valid] / df[valid]) * np.sqrt(2.0 * df[valid])
+            out[eval_idx[s0:s1][valid]] = (s_obs[valid] - e0[valid]) / np.maximum(se, _EPS)
+    return out
 
 
 def _fit_cell_type_hierarchy(
@@ -1021,43 +1089,34 @@ def _segment_single(
     r_dens = s_space * v_excess / max(v_excess + psi1, _EPS)
     s_signal = float(np.max(s_loc_m)) if n_m > 0 else 0.0
 
-    # Prior concordance kappa_prior: paired per-nucleus annulus density contrast + DM gene divergence + physical-radius f_cov
+    # Prior concordance kappa_prior: strictly local per-nucleus signal + local k=_K_ANC Kish-weighted DM gene concordance
+    # (no dataset-pooled sqrt(n_ok) annulus test, so per-nucleus acceptance is invariant to N at constant density).
     if n_pr > 0:
         pr_tree2 = cKDTree(pts2_n[pr_pos2])
-        out_pos2 = np.nonzero(prior_c == 0)[0]
-        if out_pos2.size > 0:
-            d_o2, i_o2 = pr_tree2.query(pts2_n[out_pos2], k=1, workers=nt)
-            in_ann = d_o2 <= max(1.5 * r_nuc_2d, 1.5)
-            c_in = prior_c[pr_pos2] - 1
-            cnt_in = np.bincount(c_in, minlength=n_pr)
-            sum_in = np.bincount(c_in, weights=log_r2_n[pr_pos2], minlength=n_pr)
-            c_out = prior_c[pr_pos2[i_o2[in_ann]]] - 1
-            cnt_out = np.bincount(c_out, minlength=n_pr)
-            sum_out = np.bincount(c_out, weights=log_r2_n[out_pos2[in_ann]], minlength=n_pr)
-            ok_p = (cnt_in >= 3) & (cnt_out >= 3)
-            n_ok = int(np.sum(ok_p))
-            if n_ok >= 4:
-                diff_p = (sum_out[ok_p] / cnt_out[ok_p]) - (sum_in[ok_p] / cnt_in[ok_p])
-                z_pd = float(np.mean(diff_p)) / math.sqrt(float(np.var(diff_p)) / float(n_ok) + _EPS)
-            else:
-                z_pd = 0.0
+        s_pr_loc_c = np.bincount(inv_p2, weights=ws[pr_pos2] * s_loc_i[pr_pos2], minlength=n_pr) / np.maximum(w_pr_2d, _EPS)
+        z_crit_pr = z_crit
+        need_dm = np.nonzero(s_pr_loc_c < 0.999999)[0]
+        if need_dm.size > 0 and n_pr >= 2 and n_genes > 1:
+            z_dm_c = _compute_local_prior_dm_z(prior_c, gs, ws, mx2, my2, need_dm, n_pr, n_genes, min(_K_ANC, n_pr), nt)
+            s_pr_gene_c = 1.0 / (1.0 + np.exp(-np.clip(0.5 * (np.maximum(0.0, z_dm_c) ** 2 - z_crit_pr ** 2), -50.0, 50.0)))
         else:
-            z_pd = 0.0
-        s_pr_dens = _sigmoid_clamped(0.5 * (z_pd * z_pd - z_crit_loc ** 2))
+            s_pr_gene_c = np.zeros(n_pr, dtype=np.float64)
+        s_pr_ev_c = 1.0 - (1.0 - s_pr_loc_c) * (1.0 - s_pr_gene_c)
         z_pr_dm, _ = _compute_prior_dm_significance(prior_c, gs, ws, n_pr, n_genes)
         s_pr_gene = _sigmoid_clamped(0.5 * (max(0.0, z_pr_dm) ** 2 - z_crit ** 2))
-        s_pr_ev = 1.0 - (1.0 - s_pr_dens) * (1.0 - s_pr_gene)
-        # Physical-scale peak coverage within r_nuc_2d (invariant to transcripts-per-cell density!)
+        s_pr_ev = float(np.sum(w_pr_2d * s_pr_ev_c) / max(w_pr_tot2, _EPS))
         hi_mask = log_lam2_s[m_idx] >= float(np.median(log_lam2_s[m_idx]))
         hi_pk = m_idx[hi_mask] if np.any(hi_mask) else m_idx
         d_m_pr, _ = pr_tree2.query(pts2_n[hi_pk], k=1, workers=nt)
         f_cov = float(np.mean(d_m_pr <= max(2.0 * r_nuc_2d, 1.0)))
-        if s_pr_gene > s_gene:
-            s_gene = max(s_gene, s_pr_gene * s_gene_glob)
+        if s_pr_gene > s_gene and s_pr_ev > 1e-6:
+            s_gene = max(s_gene, s_pr_ev * s_pr_gene * s_gene_glob)
             rho_knn = s_gene * rho_raw
             alpha_knn = (1.0 - rho_knn) / max(rho_knn, 1e-6)
         kappa_prior = float(np.clip(s_pr_ev * f_cov * ((1.0 - s_gene) + s_gene * s_pr_gene), 0.0, 0.99))
     else:
+        s_pr_loc_c = np.empty(0, dtype=np.float64)
+        s_pr_ev_c = np.empty(0, dtype=np.float64)
         f_cov = 0.0
         z_pr_dm = 0.0
         s_pr_ev = 0.0
@@ -1234,7 +1293,7 @@ def _segment_single(
     if n_pr > 0 and s_pr_ev > 1e-6:
         r_env = max(1.5 * d_nuc_scale, 1.5 * sigma_iso, 1.0)
         env_pr = np.exp(-0.5 * (anc_d[:, 0] / r_env) ** 2)
-        s_eff_i = 1.0 - (1.0 - s_loc_i) * (1.0 - np.minimum(0.999999, s_pr_ev * (0.5 + 0.5 * kappa_prior) * env_pr))
+        s_eff_i = 1.0 - (1.0 - s_loc_i) * (1.0 - np.minimum(0.999999, s_pr_ev_c[anc_c[:, 0] - 1] * (0.5 + 0.5 * kappa_prior) * env_pr))
     else:
         s_eff_i = s_loc_i
     bf_gate_i = np.ascontiguousarray(
@@ -1246,8 +1305,9 @@ def _segment_single(
     Pfg = np.zeros((n, k_cand), dtype=np.float64)
     if n_pr > 0:
         pr_pos = prior_c > 0
-        Pfg[pr_pos, 0] = kappa_prior
-        P0[pr_pos] = 1.0 - kappa_prior
+        kp_i = kappa_prior * s_pr_ev_c[prior_c[pr_pos] - 1]
+        Pfg[pr_pos, 0] = kp_i
+        P0[pr_pos] = 1.0 - kp_i
     if n_pk > 0:
         seed_owner = kernels.seed_peak_owners(pk_seeds, nn_m, prior_c, n_pr, k_d, kappa_prior)
         for s in range(k_cand):

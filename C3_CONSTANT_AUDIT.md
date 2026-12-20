@@ -1,6 +1,6 @@
-# SEPTUM v0.3.0 — C3 Constant-Cliff Audit
+# SEPTUM v0.3.1 — C3 Constant-Cliff Audit
 
-**Audited `src/` commit:** `46da1aca78fb1b5d9fde0c3b8ebf6876868dde06` (version `0.3.0`, compiled C++20/OpenMP + reference + CUDA FP64 backends).
+**Audited `src/` commit:** `6eed3928ec024fe57a11be962e92dfd4e28a88c3` (version `0.3.1` patch on `src/septum/solver.py` on top of `46da1ac`; deleted global paired-annulus literals `1.5`, `>= 3`, `>= 4`; reused `_K_ANC = 64` as the local prior DM neighbor count `_K_ANC_DM`, tracked below as a separate open `CLIFF/HEURISTIC` row -> **18** open rows; compiled C++20/OpenMP + reference + CUDA FP64 backends).
 
 Every non-infrastructure constant and newly introduced literal is perturbed at `0.5x / 2.0x` (or structural endpoints) on the locked canary panel (`S4` prior F1/bg_recall, `S5` corrupted-prior ARI, `D1` breast ROI cytoplasm F1, `D2` ovary ROI stain-free cytoplasm F1, plus 3 null fields: 20k uniform Poisson, 20k `1x|4x` sharp step, and 5%-missing 2D square lattice). An internal diagnostic signature confirms whether each edit altered solver execution (`Moved`).
 
@@ -48,7 +48,7 @@ Classification rule: `CLIFF/HEURISTIC` if `null_fp > 0`, `max |delta acc| >= 0.0
 | `sig_pr` | `1.25` | `HARMLESS_FLAT` | 0.0182 | 0.0000 | 0 | yes |  |
 | `merge_ceil` | `2.0` | `CLIFF/HEURISTIC` | 0.1509 | 0.1660 | 0 | yes |  |
 | `half_cell_denom` | `2.0` | `HARMLESS_FLAT` | 0.0025 | 0.0000 | 0 | yes |  |
-| `annulus_r` | `1.5` | `HARMLESS_FLAT` | 0.0000 | 0.0000 | 0 | no | Not triggered on the tight synthetic canary (sig unchanged). |
+| `_K_ANC_DM` | `64` | `CLIFF/HEURISTIC` | 0.0000 | 0.0000 | 188 | yes | Reuses `_K_ANC` in a new role (`solver.py:1100`); sweep `16/32/64/128/256` moves `5%` dup `100k` fake nuclei `0/2/188/478/520` of `525`, two-zone `r=4` `0/0/22/92/505`, edge field `28/42/66/108/240`, and `16` shifts `204,605` pancreas rows. |
 | `var_size_fl` | `0.25` | `HARMLESS_FLAT` | 0.0000 | 0.0000 | 0 | no | Not triggered on the tight synthetic canary (sig unchanged). |
 | `exp_fg_frac` | `0.85` | `HARMLESS_FLAT` | 0.0060 | 0.0000 | 0 | yes |  |
 | `contrast_exp` | `1.0` | `HARMLESS_FLAT` | 0.0006 | 0.0000 | 0 | yes |  |
@@ -62,7 +62,7 @@ Classification rule: `CLIFF/HEURISTIC` if `null_fp > 0`, `max |delta acc| >= 0.0
 | `gate_z_crit` | `|M|` | `HARMLESS_FLAT` | 0.0003 | 0.0000 | 0 | yes | Swept |M| -> N in z_crit_m. |
 | `surface_offset` | `1.0` | `CLIFF/HEURISTIC` | 0.0450 | 0.0000 | 0 | yes | Additive `+1.0` in `T_surf = 1.0 - d / sigma_surf` (`_core.cpp:885`, `reference.py`, `cuda_backend.py:187`). Swept `0.0/0.5/1.0/1.5/2.0`: ovary F1 `0.574/0.698/0.743/0.756/0.757`, S4 bg_recall `0.896/0.859/0.780/0.716/0.654`. Exact 1D `Exp(b)` centering, whereas 2D Steiner mean is `-b/(R_n+b)`; open operating-point constant targeted for replacement by normalized shell density in v0.4.0. |
 
-**Open `CLIFF/HEURISTIC` count on `46da1ac`:** **17** (none closed as kept; `0` claimed provably irreducible; all open for derived replacement in follow-on versions). Total null false positives across all perturbed runs: **`0`**. Note: `contrast_exp` and `gate_z_crit` read flat on this canary panel (which has no packed-cell, noise-pocket, or unstained-tissue case) and remain queued for sweep on those regimes in v0.4.0.
+**Open `CLIFF/HEURISTIC` count on `6eed392`:** **18** (none closed as kept; `0` claimed provably irreducible; all open for derived replacement in follow-on versions). Total null false positives across the 46da1ac i.i.d. canary perturbation sweep: **`0`** (note: the separate `_K_ANC_DM` duplicate-null sweep above reports `0/2/188/478/520` fake nuclei kept of `525` at `5%` optical duplicates). Note: `contrast_exp` and `gate_z_crit` read flat on this canary panel (which has no packed-cell, noise-pocket, or unstained-tissue case) and remain queued for sweep on those regimes in v0.4.0.
 
 ### Note on `beta_g` and `surface_offset`
 - `beta_g = max(1 - exp(-I_g), clip(1 - (C_act - 1) / T_g, 0, 1))` introduces no free scalar tuning constant, though its median/mass-weighted mean on real tissue acts as a data-dependent temperature (`0.29/0.20` breast ROI, `0.36/0.60` pancreas, `0.61/0.61` breast Rep1, `0.91/0.82` synthetic `S4`). Against `beta_g = 1` (plain likelihood): pancreas F1 `0.619` vs `0.605`, ovary F1 `0.743` vs `0.736`, ovary MECR `0.0771` vs `0.0726`, breast Rep1 hybrid `0.491` vs `0.462`, control probes rejected `31/162` vs `23/162`.
