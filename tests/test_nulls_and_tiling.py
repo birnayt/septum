@@ -258,5 +258,191 @@ def test_out_of_section_cytoplasm_cells_found_with_dense_nuclei():
         x, y, g = np.concatenate(xs), np.concatenate(ys), np.concatenate(gs)
         y_true, prior = np.concatenate(yt), np.concatenate(pr)
         res = septum.segment(x, y, g, prior_cell_id=prior, backend="cpu", n_threads=2)
-        found = sum(1 for c in range(61, 81) if np.mean(res.cell_id[y_true == c] > 0) >= 0.5)
+        pr_cids = set(np.unique(res.cell_id[prior > 0]).tolist())
+        found = 0
+        for c in range(61, 81):
+            cm = y_true == c
+            vals, cnts = np.unique(res.cell_id[cm][res.cell_id[cm] > 0], return_counts=True)
+            best_f1 = 0.0
+            for v, k in zip(vals, cnts):
+                if int(v) in pr_cids:
+                    continue
+                pm = res.cell_id == v
+                f1 = 2.0 * float(k) / float(int(cm.sum()) + int(pm.sum()))
+                if f1 > best_f1:
+                    best_f1 = f1
+            if best_f1 >= 0.5:
+                found += 1
         assert found == 20, f"nuc_ratio={nuc_ratio} found only {found}/20"
+
+
+def test_optical_redetection_and_sharp_step_nulls_zero():
+    """v0.3.0 multi-scale Fano-ratio + pair-excluded MMD^2 rejects optical re-detection and 1x->4x step."""
+    import numpy as np
+    import septum
+    rng = np.random.default_rng(31)
+    p = np.arange(1, 101, dtype=float) ** (-1.1)
+    p /= p.sum()
+    n0 = 20000
+    x0 = rng.uniform(0, 500, n0)
+    y0 = rng.uniform(0, 500, n0)
+    g0 = rng.choice(100, n0, p=p).astype(np.int32)
+    nd = n0 // 5
+    pick = rng.choice(n0, nd, replace=False)
+    ang = rng.uniform(0, 2 * np.pi, nd)
+    rad = 0.3 * np.sqrt(rng.uniform(0, 1, nd))
+    r_dup = septum.segment(
+        np.concatenate([x0, x0[pick] + rad * np.cos(ang)]),
+        np.concatenate([y0, y0[pick] + rad * np.sin(ang)]),
+        np.concatenate([g0, g0[pick]]),
+        backend="cpu",
+        n_threads=2,
+    )
+    assert r_dup.n_cells == 0, f"expected 0 cells on 20% same-gene re-detection, got {r_dup.n_cells}"
+
+    xs = np.concatenate([rng.uniform(0, 250, n0 // 5), rng.uniform(250, 500, n0 - n0 // 5)])
+    ys = rng.uniform(0, 500, n0)
+    gs = rng.choice(100, n0, p=p).astype(np.int32)
+    r_step = septum.segment(xs, ys, gs, backend="cpu", n_threads=2)
+    assert r_step.n_cells == 0, f"expected 0 cells on 1x->4x step null, got {r_step.n_cells}"
+
+
+def test_sparse_out_of_section_cells_recovered_via_local_contrast():
+    """v0.3.0 Gamma(k_d) local peak contrast recovers out-of-section cells at 0.5x and 0.35x cytoplasmic density."""
+    import numpy as np
+    import septum
+    for oo_ratio, min_found in [(0.7, 18), (0.5, 12), (0.35, 10)]:
+        rg = np.random.default_rng(77)
+        xs, ys, gs, yt, pr, ctrs = [], [], [], [], [], []
+        while len(ctrs) < 80:
+            cx, cy = rg.uniform(12, 248), rg.uniform(12, 248)
+            if all((cx - ax) ** 2 + (cy - ay) ** 2 >= 18 ** 2 for ax, ay in ctrs):
+                ctrs.append((cx, cy))
+        r_cell, r_nuc, n_cyto = 5.5, 2.6, 120
+        n_nuc = int(round(n_cyto * (r_nuc ** 2 / (r_cell ** 2 - r_nuc ** 2)) * 2.3))
+        for i, (cx, cy) in enumerate(ctrs):
+            cid, ct = i + 1, i % 4
+            if i < 60:
+                rc = np.sqrt(rg.uniform(r_nuc ** 2, r_cell ** 2, n_cyto))
+                ac = rg.uniform(0, 2 * np.pi, n_cyto)
+                rn = r_nuc * np.sqrt(rg.uniform(0, 1, n_nuc))
+                an = rg.uniform(0, 2 * np.pi, n_nuc)
+                xs.extend([cx + rc * np.cos(ac), cx + rn * np.cos(an)])
+                ys.extend([cy + rc * np.sin(ac), cy + rn * np.sin(an)])
+                nt = n_cyto + n_nuc
+                gs.append(rg.integers(ct * 15, (ct + 1) * 15, nt, dtype=np.int32))
+                yt.append(np.full(nt, cid, np.int64))
+                pr.extend([np.zeros(n_cyto, np.int64), np.full(n_nuc, cid, np.int64)])
+            else:
+                n_oo = max(20, int(round(n_cyto * (r_cell ** 2 / (r_cell ** 2 - r_nuc ** 2)) * oo_ratio)))
+                rc = r_cell * np.sqrt(rg.uniform(0, 1, n_oo))
+                ac = rg.uniform(0, 2 * np.pi, n_oo)
+                xs.append(cx + rc * np.cos(ac))
+                ys.append(cy + rc * np.sin(ac))
+                gs.append(rg.integers(ct * 15, (ct + 1) * 15, n_oo, dtype=np.int32))
+                yt.append(np.full(n_oo, cid, np.int64))
+                pr.append(np.zeros(n_oo, np.int64))
+        n_bg = int(0.18 * sum(len(a) for a in xs))
+        xs.append(rg.uniform(0, 260, n_bg))
+        ys.append(rg.uniform(0, 260, n_bg))
+        gs.append(rg.integers(0, 60, n_bg, dtype=np.int32))
+        yt.append(np.zeros(n_bg, np.int64))
+        pr.append(np.zeros(n_bg, np.int64))
+        xa, ya, ga, yta, pra = map(np.concatenate, (xs, ys, gs, yt, pr))
+        res = septum.segment(xa, ya, ga, prior_cell_id=pra, backend="cpu", n_threads=2)
+        pr_cids = set(np.unique(res.cell_id[pra > 0]).tolist())
+        found = 0
+        for cid in range(61, 81):
+            cm = yta == cid
+            vals, cnts = np.unique(res.cell_id[cm][res.cell_id[cm] > 0], return_counts=True)
+            best_f1 = max(
+                (2.0 * float(k) / float(int(cm.sum()) + int(np.sum(res.cell_id == v)))
+                 for v, k in zip(vals, cnts) if int(v) not in pr_cids),
+                default=0.0,
+            )
+            if best_f1 >= 0.5:
+                found += 1
+        assert found >= min_found, f"oo_ratio={oo_ratio}: found {found}/20 < {min_found}"
+
+
+def test_packed_confluent_out_of_section_cells_and_dense_split():
+    """v0.3.0 recovers nucleus-less cells on packed hex grids (84%/66%) and avoids splitting rich 700-1500 tx cells."""
+    import numpy as np
+    import septum
+    for spacing_fac, min_found in [(1.0, 8), (1.15, 16)]:
+        rng = np.random.default_rng(81)
+        r = 6.5
+        sp = 2.0 * r * spacing_fac
+        cen = [
+            (sp * (i + 0.5 * (j % 2)) + rng.uniform(-0.5, 0.5) + r, sp * 0.866 * j + rng.uniform(-0.5, 0.5) + r)
+            for i in range(9) for j in range(9)
+        ]
+        xs, ys, gs, yts, prs, nonuc = [], [], [], [], [], []
+        for rank, i in enumerate(rng.permutation(len(cen))):
+            cx, cy = cen[i]
+            cid = i + 1
+            ct = int(rng.integers(0, 4))
+            no = (rank % 4 == 3)
+            m = int(rng.poisson(150))
+            rad = r * np.sqrt(rng.uniform(0, 1, m))
+            ang = rng.uniform(0, 2 * np.pi, m)
+            xs.append(cx + rad * np.cos(ang))
+            ys.append(cy + rad * np.sin(ang))
+            gs.append(rng.integers(ct * 15, (ct + 1) * 15, m, dtype=np.int32))
+            yts.append(np.full(m, cid, np.int64))
+            if no:
+                prs.append(np.zeros(m, np.int64))
+                nonuc.append(cid)
+            else:
+                prs.append(np.where(rad <= 2.5, cid, 0))
+                k = int(rng.poisson(30))
+                r2 = 2.5 * np.sqrt(rng.uniform(0, 1, k))
+                a2 = rng.uniform(0, 2 * np.pi, k)
+                xs.append(cx + r2 * np.cos(a2))
+                ys.append(cy + r2 * np.sin(a2))
+                gs.append(rng.integers(ct * 15, (ct + 1) * 15, k, dtype=np.int32))
+                yts.append(np.full(k, cid, np.int64))
+                prs.append(np.full(k, cid, np.int64))
+        xa, ya, ga, yta, pra = map(np.concatenate, (xs, ys, gs, yts, prs))
+        res = septum.segment(xa, ya, ga, prior_cell_id=pra, backend="cpu", n_threads=2)
+        pr_cids = set(np.unique(res.cell_id[pra > 0]).tolist())
+        found = 0
+        for cid in nonuc:
+            cm = yta == cid
+            vals, cnts = np.unique(res.cell_id[cm][res.cell_id[cm] > 0], return_counts=True)
+            best_f1 = max(
+                (2.0 * float(k) / float(int(cm.sum()) + int(np.sum(res.cell_id == v)))
+                 for v, k in zip(vals, cnts) if int(v) not in pr_cids),
+                default=0.0,
+            )
+            if best_f1 >= 0.5:
+                found += 1
+        assert found >= min_found, f"spacing_fac={spacing_fac}: found {found}/{len(nonuc)} < {min_found}"
+
+
+def test_sub_poisson_square_lattice_and_depth_preserving_null():
+    """Hyper-uniform 5%-missing 2D square lattice and depth-preserving Poisson gene-share redraw return 0 cells."""
+    import numpy as np
+    import septum
+    gx, gy = np.meshgrid(np.arange(100) * 2.0, np.arange(100) * 2.0)
+    gx, gy = gx.ravel(), gy.ravel()
+    rng = np.random.default_rng(5)
+    km = rng.random(len(gx)) >= 0.05
+    lx = np.repeat(gx[km], 2)
+    ly = np.repeat(gy[km], 2)
+    lg = rng.integers(0, 100, len(lx), dtype=np.int32)
+    assert septum.segment(lx, ly, lg, backend="cpu", n_threads=2).n_cells == 0
+
+    # Depth-preserving rising-depth null (1x -> 10x across x) with per-site Poisson counts
+    ns = 12000
+    sx = rng.uniform(0, 500, ns)
+    sy = rng.uniform(0, 500, ns)
+    depth = 1.0 + 9.0 * (sx / 500.0)
+    ct = rng.poisson(depth)
+    kp = ct > 0
+    pg = np.arange(1, 101, dtype=float) ** (-1.1)
+    pg /= pg.sum()
+    assert septum.segment(
+        sx[kp], sy[kp], rng.choice(100, int(kp.sum()), p=pg).astype(np.int32),
+        weights=ct[kp].astype(float), backend="cpu", n_threads=2,
+    ).n_cells == 0
