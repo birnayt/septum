@@ -345,7 +345,6 @@ def accumulate_moments_and_gaussians(
         wi = float(w[i])
         is_nuc = prior[i] > 0
         xi = coords[i]
-        xxi = np.outer(xi, xi)
         for s in range(k_cand):
             c = int(cand[i, s])
             p = float(pfg[i, s])
@@ -356,8 +355,9 @@ def accumulate_moments_and_gaussians(
                     mn[ci] += wp
                 else:
                     mc[ci] += wp
-                sx[ci] += wp * xi
-                sxx[ci] += wp * xxi
+                dx = xi - mu_init[ci]
+                sx[ci] += wp * dx
+                sxx[ci] += wp * np.outer(dx, dx)
 
     nu0 = float(dim + 4)
     var0 = max(sigma_iso * sigma_iso, 1e-4)
@@ -377,7 +377,7 @@ def accumulate_moments_and_gaussians(
             prec[ci] = eye / var0
             logdet[ci] = float(dim) * math.log(var0)
             continue
-        mu[ci] = (sx[ci] + w_init * mu_init[ci]) / (mass + w_init)
+        mu[ci] = mu_init[ci] + sx[ci] / (mass + w_init)
         mx = sx[ci] / mass
         cov = sxx[ci] / mass - np.outer(mx, mx)
         cov = 0.5 * (cov + cov.T)

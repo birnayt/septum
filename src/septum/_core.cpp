@@ -1106,7 +1106,7 @@ accumulate_moments_and_gaussians(
 
     {
         py::gil_scoped_release release;
-        // Canonical sequential reduction for exact 1t == Nt.
+        // Canonical sequential reduction shifted around mu_init[ci] to avoid catastrophic cancellation.
         for (int64_t i = 0; i < n; ++i) {
             const double wi = w[i];
             const bool is_nuc = (prior[i] > 0);
@@ -1122,18 +1122,22 @@ accumulate_moments_and_gaussians(
                 const double wp = wi * p;
                 const int64_t ci = c - 1;
                 if (is_nuc) mn[ci] += wp; else mc[ci] += wp;
+                const double* mi = &mu_init[ci * dim];
+                const double dx0 = x0 - mi[0];
+                const double dx1 = x1 - mi[1];
                 double* sxi = &sx[static_cast<size_t>(ci * dim)];
                 double* sxxi = &sxx[static_cast<size_t>(ci * dd)];
-                sxi[0] += wp * x0;
-                sxi[1] += wp * x1;
-                sxxi[0] += wp * x0 * x0;
-                sxxi[1] += wp * x0 * x1;
-                sxxi[dim + 1] += wp * x1 * x1;
+                sxi[0] += wp * dx0;
+                sxi[1] += wp * dx1;
+                sxxi[0] += wp * dx0 * dx0;
+                sxxi[1] += wp * dx0 * dx1;
+                sxxi[dim + 1] += wp * dx1 * dx1;
                 if (dim == 3) {
-                    sxi[2] += wp * x2;
-                    sxxi[2] += wp * x0 * x2;
-                    sxxi[5] += wp * x1 * x2;
-                    sxxi[8] += wp * x2 * x2;
+                    const double dx2 = x2 - mi[2];
+                    sxi[2] += wp * dx2;
+                    sxxi[2] += wp * dx0 * dx2;
+                    sxxi[5] += wp * dx1 * dx2;
+                    sxxi[8] += wp * dx2 * dx2;
                 }
             }
         }
@@ -1160,7 +1164,7 @@ accumulate_moments_and_gaussians(
             const double* sxi = &sx[static_cast<size_t>(ci * dim)];
             const double* sxxi = &sxx[static_cast<size_t>(ci * dd)];
             for (int64_t d = 0; d < dim; ++d) {
-                mo[d] = (sxi[d] + w_init * mi[d]) / (mass + w_init);
+                mo[d] = mi[d] + sxi[d] / (mass + w_init);
             }
             const double inv_m = 1.0 / mass;
             const double inv_tot = 1.0 / (mass + nu0);
