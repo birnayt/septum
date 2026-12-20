@@ -24,6 +24,21 @@ except Exception:
     _cpp_mod = None
 
 _EPS = 1e-12
+_F64_INFO = np.finfo(np.float64)
+
+
+def _pow2_scale(v: float) -> float:
+    """Exact IEEE-754 power-of-two scaling factor keeping v / scale in O(1)."""
+    _, exp = math.frexp(v)
+    exp = min(max(exp, _F64_INFO.minexp), _F64_INFO.maxexp - 1)
+    return math.ldexp(1.0, exp)
+
+
+def _clamp_overflow(v: float) -> float:
+    """Clamp genuine float64 overflow to finfo.max while preserving NaN."""
+    return math.copysign(float(_F64_INFO.max), v) if math.isinf(v) else v
+
+
 _MAD_TO_STD = 1.4826022185076024
 _MAD_ARE = 0.3675
 _V_MAD_GAMMA10 = 0.102624  # (1.482602 * MAD(ln Gamma(10)))^2
@@ -562,35 +577,71 @@ def _segment_single(
     n_genes = int(g_compact.max()) + 1
     g_freq = np.bincount(g_compact, weights=w_arr, minlength=n_genes)
 
-    # Translation-invariant centering
-    x_c = x_arr - float(np.median(x_arr))
-    y_c = y_arr - float(np.median(y_arr))
-    span_xy = math.hypot(float(np.ptp(x_c)), float(np.ptp(y_c)))
-    if span_xy <= 0.0:
+    # Pre-scale raw coordinates unconditionally by an exact power of two so centering never overflows
+    raw_max_xy = max(float(np.max(np.abs(x_arr))), float(np.max(np.abs(y_arr))))
+    if raw_max_xy <= 0.0:
         return _pack_ret(
             np.zeros(n, dtype=np.int64),
             np.ones(n, dtype=np.float64),
             np.ones(n, dtype=np.float64),
             {"n_tx": n, "n_cells": 0, "backend": backend_used, "converged": True, "nan_count": 0, "degenerate_coords": True},
         )
+    pre_scale_xy = _pow2_scale(raw_max_xy)
+    x_pre = x_arr / pre_scale_xy
+    y_pre = y_arr / pre_scale_xy
 
-    has_z_input = z_arr is not None and float(np.std(z_arr)) > 0.0
-    z_c = (z_arr - float(np.median(z_arr))) if has_z_input else np.zeros(n, dtype=np.float64)
+    # Translation-invariant centering
+    x_c = x_pre - float(np.median(x_pre))
+    y_c = y_pre - float(np.median(y_pre))
+    max_abs_xy = max(float(np.max(np.abs(x_c))), float(np.max(np.abs(y_c))))
+    if max_abs_xy <= 0.0:
+        return _pack_ret(
+            np.zeros(n, dtype=np.int64),
+            np.ones(n, dtype=np.float64),
+            np.ones(n, dtype=np.float64),
+            {"n_tx": n, "n_cells": 0, "backend": backend_used, "converged": True, "nan_count": 0, "degenerate_coords": True},
+        )
+    post_scale_xy = _pow2_scale(max_abs_xy)
+    x_s = x_c / post_scale_xy
+    y_s = y_c / post_scale_xy
+    span_xy = math.hypot(float(np.ptp(x_s)), float(np.ptp(y_s)))
+
+    has_z_input = z_arr is not None and bool(np.min(z_arr) < np.max(z_arr))
+    if has_z_input:
+        z_pre_scale = _pow2_scale(float(np.max(np.abs(z_arr))))
+        z_pre = z_arr / z_pre_scale
+        z_c = z_pre - float(np.median(z_pre))
+    else:
+        z_pre_scale = 1.0
+        z_c = np.zeros(n, dtype=np.float64)
     has_prior = pr_arr is not None and bool(np.any(pr_arr > 0))
 
     # Canonical row ordering: injective relabel- & permutation-invariant gene spatial signature
     # prevents ties when multiple equal-frequency genes share identical binned (x, y) coordinates.
     inv_gf = 1.0 / np.maximum(g_freq, _EPS)
-    g_mx = np.round(np.bincount(g_compact, weights=w_arr * x_c, minlength=n_genes) * inv_gf / span_xy, 10)
-    g_my = np.round(np.bincount(g_compact, weights=w_arr * y_c, minlength=n_genes) * inv_gf / span_xy, 10)
+    g_mx = np.round(np.bincount(g_compact, weights=w_arr * x_s, minlength=n_genes) * inv_gf / span_xy, 10)
+    g_my = np.round(np.bincount(g_compact, weights=w_arr * y_s, minlength=n_genes) * inv_gf / span_xy, 10)
     g_mr2 = np.round(
-        np.bincount(g_compact, weights=w_arr * (x_c * x_c + y_c * y_c), minlength=n_genes) * inv_gf / (span_xy * span_xy),
+        np.bincount(g_compact, weights=w_arr * (x_s * x_s + y_s * y_s), minlength=n_genes) * inv_gf / (span_xy * span_xy),
         10,
     )
-    row_order = np.lexsort((g_mr2[g_compact], g_my[g_compact], g_mx[g_compact], g_freq[g_compact], w_arr, z_c, y_c, x_c))
-    xs = np.ascontiguousarray(x_c[row_order], dtype=np.float64)
-    ys = np.ascontiguousarray(y_c[row_order], dtype=np.float64)
-    zs = np.ascontiguousarray(z_c[row_order], dtype=np.float64) if has_z_input else None
+    row_order = np.lexsort((g_mr2[g_compact], g_my[g_compact], g_mx[g_compact], g_freq[g_compact], w_arr, z_c, y_s, x_s))
+    xs = np.ascontiguousarray(x_s[row_order], dtype=np.float64)
+    ys = np.ascontiguousarray(y_s[row_order], dtype=np.float64)
+    if has_z_input:
+        zs_raw = z_c[row_order]
+        z_max_abs = float(np.max(np.abs(zs_raw)))
+        _, e_max = math.frexp(z_max_abs)
+        e_max = min(max(e_max, _F64_INFO.minexp), _F64_INFO.maxexp - 1)
+        z_unit_scale = math.ldexp(1.0, e_max)
+        z_std_unit = float(np.std(zs_raw / z_unit_scale))
+        _, e_std = math.frexp(z_std_unit) if z_std_unit > 0.0 else (0.0, 0)
+        e_post = min(max(e_max + e_std, _F64_INFO.minexp), _F64_INFO.maxexp - 1)
+        z_post_scale = math.ldexp(1.0, e_post)
+        zn = np.ascontiguousarray(zs_raw / z_post_scale, dtype=np.float64)
+    else:
+        z_post_scale = 1.0
+        zn = None
     gs = np.ascontiguousarray(g_compact[row_order], dtype=np.int32)
     ws = np.ascontiguousarray(w_arr[row_order], dtype=np.float64)
     prs_raw = np.ascontiguousarray(pr_arr[row_order], dtype=np.int64) if has_prior else np.zeros(n, dtype=np.int64)
@@ -643,6 +694,7 @@ def _segment_single(
 
     xn = xs / r0
     yn = ys / r0
+    r0_diag = _clamp_overflow((r0 * post_scale_xy) * pre_scale_xy)
 
     area_i = ws / np.maximum(lam2, _EPS)
     area_cap = float(np.percentile(area_i, _AREA_PCT))
@@ -679,7 +731,7 @@ def _segment_single(
 
     # Canonicalize prior IDs before computing local-maxima prior coverage
     if has_prior:
-        prior_c, n_pr, orig_prior_by_canon = _canonicalize_prior_ids(prs_raw, xn, yn, zs, ws)
+        prior_c, n_pr, orig_prior_by_canon = _canonicalize_prior_ids(prs_raw, xn, yn, zn, ws)
     else:
         prior_c, n_pr, orig_prior_by_canon = np.zeros(n, dtype=np.int32), 0, np.empty(0, dtype=np.int64)
 
@@ -889,10 +941,11 @@ def _segment_single(
         kappa_prior = 0.0
         lam_cyto_ref = 0.0
 
-    # Continuous anisotropic z scaling
+    # Continuous anisotropic z scaling on dimensionless unit-std zn (invariant to axial units)
+    w_z_n = 0.0
     w_z = 0.0
-    if has_z_input and zs is not None:
-        w_z_pr = 0.0
+    if has_z_input and zn is not None:
+        w_z_pr_n = 0.0
         if n_pr >= 2 and kappa_prior > 1e-6:
             pos = prior_c > 0
             inv_p = prior_c[pos] - 1
@@ -901,27 +954,28 @@ def _segment_single(
             w_p_tot = float(np.sum(w_sum_p))
             cx_p = np.bincount(inv_p, weights=wp * xn[pos], minlength=n_pr) / np.maximum(w_sum_p, _EPS)
             cy_p = np.bincount(inv_p, weights=wp * yn[pos], minlength=n_pr) / np.maximum(w_sum_p, _EPS)
-            cz_p = np.bincount(inv_p, weights=wp * zs[pos], minlength=n_pr) / np.maximum(w_sum_p, _EPS)
+            cz_p = np.bincount(inv_p, weights=wp * zn[pos], minlength=n_pr) / np.maximum(w_sum_p, _EPS)
             var_xy_in = 0.5 * float(np.sum(wp * ((xn[pos] - cx_p[inv_p]) ** 2 + (yn[pos] - cy_p[inv_p]) ** 2))) / max(w_p_tot, _EPS)
-            var_z_in = float(np.sum(wp * (zs[pos] - cz_p[inv_p]) ** 2)) / max(w_p_tot, _EPS)
+            var_z_in = float(np.sum(wp * (zn[pos] - cz_p[inv_p]) ** 2)) / max(w_p_tot, _EPS)
             _, cnn = cKDTree(np.column_stack([cx_p, cy_p])).query(np.column_stack([cx_p, cy_p]), k=2, workers=nt)
-            dz_nbr = cz_p - cz_p[cnn[:, 1]]
+            nbr_p = np.where(cnn[:, 0] == np.arange(n_pr, dtype=cnn.dtype), cnn[:, 1], cnn[:, 0])
+            dz_nbr = cz_p - cz_p[nbr_p]
             var_z_b = 0.5 * float(np.mean(dz_nbr * dz_nbr))
             icc_z = var_z_b / max(var_z_b + var_z_in, _EPS)
             if var_z_in > _EPS and var_xy_in > _EPS:
-                w_z_pr = icc_z * math.sqrt(var_xy_in / var_z_in)
+                w_z_pr_n = icc_z * math.sqrt(var_xy_in / var_z_in)
 
-        w_z_sf = 0.0
+        w_z_sf_n = 0.0
         if n_genes > 1 and s_gene > 1e-6:
             stride = max(1, n // 5000)
             if stride == 1:
                 sub_i = np.arange(n, dtype=np.int64)
             else:
                 sub_i = np.argsort(r2_all, kind="mergesort")[::stride].astype(np.int64)
-            dz_med = float(np.median(np.abs(zs[sub_i, None] - zs[nn2[sub_i, 1 : k_d + 1]])))
+            dz_med = float(np.median(np.abs(zn[sub_i, None] - zn[nn2[sub_i, 1 : k_d + 1]])))
             if dz_med > _EPS:
                 wg = np.ascontiguousarray(1.0 / (p_global + 1.0 / float(n_genes)), dtype=np.float64)
-                sc, wc_v, w2c, sf, wf_v, w2f = kernels.z_split_homophily_sums(nn2, zs, gs, ws, wg, k_d, dz_med, nt)
+                sc, wc_v, w2c, sf, wf_v, w2f = kernels.z_split_homophily_sums(nn2, zn, gs, ws, wg, k_d, dz_med, nt)
                 wc_s, wf_s = max(wc_v, _EPS), max(wf_v, _EPS)
                 rc, rf = sc / wc_s, sf / wf_s
                 mu_p = float(np.sum((p_global ** 2) * wg))
@@ -932,12 +986,13 @@ def _segment_single(
                 if rc > rf:
                     icc_z_sf = float(np.clip((rc - rf) / max(rc - mu_p, _EPS), 0.0, 1.0))
                     sig_z_sf = max(dz_med * _MAD_TO_STD / math.sqrt(2.0), _EPS)
-                    w_z_sf = s_zg * icc_z_sf * ((1.0 / math.sqrt(2.0)) / sig_z_sf)
+                    w_z_sf_n = s_zg * icc_z_sf * ((1.0 / math.sqrt(2.0)) / sig_z_sf)
 
-        w_z = kappa_prior * w_z_pr + (1.0 - kappa_prior) * w_z_sf
+        w_z_n = kappa_prior * w_z_pr_n + (1.0 - kappa_prior) * w_z_sf_n
+        w_z = _clamp_overflow((w_z_n / z_post_scale) / z_pre_scale)
 
-    if has_z_input and zs is not None and w_z > 1e-6:
-        coords = np.ascontiguousarray(np.column_stack([xn, yn, zs * w_z]), dtype=np.float64)
+    if has_z_input and zn is not None and w_z_n > 1e-6:
+        coords = np.ascontiguousarray(np.column_stack([xn, yn, zn * w_z_n]), dtype=np.float64)
         d_m, nn_m = cKDTree(coords).query(coords, k=k_g + 1, workers=nt)
         d_m = np.ascontiguousarray(d_m, dtype=np.float64)
         nn_m = np.ascontiguousarray(nn_m, dtype=np.int64)
@@ -1011,7 +1066,7 @@ def _segment_single(
             np.ones(n, dtype=np.float64),
             {
                 "n_tx": n, "n_genes": n_genes, "n_cells": 0, "n_prior_cells": 0, "n_peak_seeds": 0,
-                "n_types": 1, "dim": dim, "backend": backend_used, "r0": float(r0),
+                "n_types": 1, "dim": dim, "backend": backend_used, "r0": float(r0_diag),
         "k_meso_phys": int(k_meso_phys), "w_z": float(w_z),
                 "z_space": float(z_space), "z_gene": float(z_gene), "s_space": float(s_space),
                 "s_gene": float(s_gene), "s_signal": float(s_signal), "kappa_prior": 0.0,
@@ -1310,7 +1365,7 @@ def _segment_single(
         "n_types": int(k_types),
         "dim": int(dim),
         "backend": backend_used,
-        "r0": float(r0),
+        "r0": float(r0_diag),
         "k_meso_phys": int(k_meso_phys),
         "w_z": float(w_z),
         "h_mode": float(h_mode),
