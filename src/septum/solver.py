@@ -79,38 +79,52 @@ def _shell_log_r2(vals: np.ndarray, r0: float) -> np.ndarray:
     return np.log(np.maximum(np.mean((vals / r0) ** 2, axis=1), 1e-12))
 
 
-def _query_knn_chunked(
+def _query_knn_with_shell_buf_chunked(
     tree: cKDTree,
     pts: np.ndarray,
     k_out: int,
-    k_query: int,
+    k_b_stat: int,
     n_threads: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Query k_query+1 neighbors in bounded chunks, retaining only the first k_out+1 columns."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Query k_b_stat+1 neighbors once in bounded chunks.
+
+    Retains the first k_out+1 distance/index columns plus only the big-shell
+    distance tail beyond k_out so shell log-mean-square statistics can be
+    computed in main's exact operation order after r0 is known without a second
+    cKDTree query.
+    """
     n = pts.shape[0]
     d_out = np.empty((n, k_out + 1), dtype=np.float64)
     nn_out = np.empty((n, k_out + 1), dtype=np.int64)
+    b_lo = k_b_stat // 2 + 1
+    b_hi = k_b_stat + 1
+    # When b_hi <= k_out + 1, the big-shell slice already fits in d_out.
+    # For normal n >= 41, k_out = 20 and b_lo = 21 == k_out + 1 (zero overlap).
+    b_tail_start = max(b_lo, k_out + 1)
+    b_raw = np.empty((n, b_hi - b_tail_start), dtype=np.float64) if b_hi > b_tail_start else None
     chunk = max(1, int(_KNN_CHUNK))
     for s0 in range(0, n, chunk):
         s1 = min(n, s0 + chunk)
-        dc, nnc = tree.query(pts[s0:s1], k=k_query + 1, workers=n_threads)
+        dc, nnc = tree.query(pts[s0:s1], k=k_b_stat + 1, workers=n_threads)
         if dc.ndim == 1:
             dc, nnc = dc[:, None], nnc[:, None]
         d_out[s0:s1] = dc[:, : k_out + 1]
         nn_out[s0:s1] = nnc[:, : k_out + 1]
-    return d_out, nn_out
+        if b_raw is not None:
+            b_raw[s0:s1] = dc[:, b_tail_start:b_hi]
+    return d_out, nn_out, b_raw
 
 
-def _query_shell_log_r2_chunked(
-    tree: cKDTree,
-    pts: np.ndarray,
+def _compute_shell_log_r2_chunked(
+    d_out: np.ndarray,
+    b_raw: np.ndarray | None,
     k_s_stat: int,
     k_b_stat: int,
     r0: float,
-    n_threads: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute shell log-mean-square statistics in bounded chunks in main's exact order."""
-    n = pts.shape[0]
+    n = d_out.shape[0]
+    k_out_cols = d_out.shape[1]
     ys = np.empty(n, dtype=np.float64)
     yb = np.empty(n, dtype=np.float64)
     s_lo = k_s_stat // 2 + 1
@@ -120,11 +134,14 @@ def _query_shell_log_r2_chunked(
     chunk = max(1, int(_KNN_CHUNK))
     for s0 in range(0, n, chunk):
         s1 = min(n, s0 + chunk)
-        dc, _ = tree.query(pts[s0:s1], k=k_b_stat + 1, workers=n_threads)
-        if dc.ndim == 1:
-            dc = dc[:, None]
-        ys[s0:s1] = _shell_log_r2(dc[:, s_lo:s_hi], r0)
-        yb[s0:s1] = _shell_log_r2(dc[:, b_lo:b_hi], r0)
+        ys[s0:s1] = _shell_log_r2(d_out[s0:s1, s_lo:s_hi], r0)
+        if b_raw is None:
+            b_vals = d_out[s0:s1, b_lo:b_hi]
+        elif b_lo >= k_out_cols:
+            b_vals = b_raw[s0:s1]
+        else:
+            b_vals = np.concatenate((d_out[s0:s1, b_lo:k_out_cols], b_raw[s0:s1]), axis=1)
+        yb[s0:s1] = _shell_log_r2(b_vals, r0)
     return ys, yb
 
 
@@ -886,13 +903,12 @@ def _segment_single(
             ks_b = min(2 * ks_g, n_sites - 1)
             k_s_stat = min(max(2, ks_d // 2), ks_g)
             k_b_stat = ks_b
-            u_tree = cKDTree(u_pts)
-            du_raw, nnu = _query_knn_chunked(u_tree, u_pts, ks_g, k_b_stat, nt)
+            du_raw, nnu, bu_raw = _query_knn_with_shell_buf_chunked(cKDTree(u_pts), u_pts, ks_g, k_b_stat, nt)
             r0 = float(np.median(du_raw[:, ks_d]))
             if r0 <= 0.0:
                 r0 = span_xy / math.sqrt(float(n_sites))
-            ys_u, yb_u = _query_shell_log_r2_chunked(u_tree, u_pts, k_s_stat, k_b_stat, r0, nt)
-            del u_tree
+            ys_u, yb_u = _compute_shell_log_r2_chunked(du_raw, bu_raw, k_s_stat, k_b_stat, r0)
+            del bu_raw
             du_raw /= r0
             du_n = du_raw
             lam_u, log_lam_su = kernels.compute_density_and_smooth(du_n, nnu, w_site, ks_d, 1.0, nt)
@@ -911,15 +927,14 @@ def _segment_single(
     if not has_dup_xy:
         k_s_stat = min(max(2, k_d // 2), k_g)
         k_b_stat = min(2 * k_g, n - 1)
-        p2_tree = cKDTree(pts2_raw)
-        d2_raw, nn2 = _query_knn_chunked(p2_tree, pts2_raw, k_g, k_b_stat, nt)
+        d2_raw, nn2, b2_raw = _query_knn_with_shell_buf_chunked(cKDTree(pts2_raw), pts2_raw, k_g, k_b_stat, nt)
         rk_raw = d2_raw[:, k_d]
         r0 = float(np.median(rk_raw))
         if r0 <= 0.0:
             pos_rk = rk_raw[rk_raw > 0.0]
             r0 = float(np.median(pos_rk)) if pos_rk.size > 0 else span_xy / math.sqrt(float(n))
-        log_r2_s_n, log_r2_b_n = _query_shell_log_r2_chunked(p2_tree, pts2_raw, k_s_stat, k_b_stat, r0, nt)
-        del p2_tree, rk_raw
+        log_r2_s_n, log_r2_b_n = _compute_shell_log_r2_chunked(d2_raw, b2_raw, k_s_stat, k_b_stat, r0)
+        del b2_raw, rk_raw
         d2_raw /= r0
         d2_n = d2_raw
         lam2, log_lam2_s = kernels.compute_density_and_smooth(d2_n, nn2, ws, k_d, 1.0, nt)

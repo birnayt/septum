@@ -52,13 +52,44 @@ def test_query_knn_and_shell_log_r2_bit_exact_with_main(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(_solver, "_KNN_CHUNK", 37)
     tree = cKDTree(pts)
-    d_out, nn_out = _solver._query_knn_chunked(tree, pts, k_g, k_b, 2)
-    ys, yb = _solver._query_shell_log_r2_chunked(tree, pts, k_s, k_b, r0, 2)
+    d_out, nn_out, b_raw = _solver._query_knn_with_shell_buf_chunked(tree, pts, k_g, k_b, 2)
+    assert b_raw is not None and b_raw.shape == (pts.shape[0], k_b - k_b // 2)
+    ys, yb = _solver._compute_shell_log_r2_chunked(d_out, b_raw, k_s, k_b, r0)
 
     assert np.array_equal(d_out, d_full[:, : k_g + 1])
     assert np.array_equal(nn_out, nn_full[:, : k_g + 1])
     assert np.array_equal(ys, ref_ys)
     assert np.array_equal(yb, ref_yb)
+
+    # Verify contained (n <= 21), partial-overlap (22 <= n <= 40), and exact boundary (n = 41) big-shell regimes
+    for n_sub, expect_buf, chunk_sz in (
+        (12, False, 11),
+        (21, False, 11),
+        (22, True, 11),
+        (30, True, 11),
+        (40, True, 11),
+        (41, True, 1),
+    ):
+        pts_sub = pts[:n_sub]
+        k_g_s = min(_solver._K_GRAPH, n_sub - 1)
+        k_d_s = min(_solver._K_DENS, k_g_s)
+        k_s_s = min(max(2, k_d_s // 2), k_g_s)
+        k_b_s = min(2 * k_g_s, n_sub - 1)
+        df_s, nnf_s = cKDTree(pts_sub).query(pts_sub, k=k_b_s + 1, workers=1)
+        r0_s = float(np.median(df_s[:, k_d_s]))
+        dfn_s = df_s / r0_s
+        ref_ys_s = np.log(np.maximum(np.mean(dfn_s[:, k_s_s // 2 + 1 : k_s_s + 1] ** 2, axis=1), 1e-12))
+        ref_yb_s = np.log(np.maximum(np.mean(dfn_s[:, k_b_s // 2 + 1 : k_b_s + 1] ** 2, axis=1), 1e-12))
+        monkeypatch.setattr(_solver, "_KNN_CHUNK", chunk_sz)
+        do_s, nno_s, br_s = _solver._query_knn_with_shell_buf_chunked(cKDTree(pts_sub), pts_sub, k_g_s, k_b_s, 1)
+        assert (br_s is not None) is expect_buf
+        if expect_buf:
+            assert br_s is not None and br_s.shape == (n_sub, k_b_s - max(k_b_s // 2 + 1, k_g_s + 1) + 1)
+        ys_s, yb_s = _solver._compute_shell_log_r2_chunked(do_s, br_s, k_s_s, k_b_s, r0_s)
+        assert np.array_equal(do_s, df_s[:, : k_g_s + 1])
+        assert np.array_equal(nno_s, nnf_s[:, : k_g_s + 1])
+        assert np.array_equal(ys_s, ref_ys_s)
+        assert np.array_equal(yb_s, ref_yb_s)
 
     # Power-of-two extreme scale leaves (d / r0) strictly bit-exact against unscaled reference
     sc_pow2 = math.ldexp(1.0, -530)
@@ -82,7 +113,8 @@ def test_query_knn_and_shell_log_r2_bit_exact_with_main(monkeypatch: pytest.Monk
     d_full_sc_n = d_full_sc / (r0 * sc)
     ref_ys_sc = np.log(np.maximum(np.mean(d_full_sc_n[:, k_s // 2 + 1 : k_s + 1] ** 2, axis=1), 1e-12))
     ref_yb_sc = np.log(np.maximum(np.mean(d_full_sc_n[:, k_b // 2 + 1 : k_b + 1] ** 2, axis=1), 1e-12))
-    ys_c, yb_c = _solver._query_shell_log_r2_chunked(cKDTree(pts_sc), pts_sc, k_s, k_b, r0 * sc, 1)
+    do_sc, _, br_sc = _solver._query_knn_with_shell_buf_chunked(cKDTree(pts_sc), pts_sc, k_g, k_b, 1)
+    ys_c, yb_c = _solver._compute_shell_log_r2_chunked(do_sc, br_sc, k_s, k_b, r0 * sc)
     assert np.array_equal(ys_c, ref_ys_sc)
     assert np.array_equal(yb_c, ref_yb_sc)
 
@@ -108,13 +140,13 @@ def test_chunked_paths_bit_exact_across_chunk_sizes(monkeypatch: pytest.MonkeyPa
         assert 3 <= len(np.unique(np.column_stack([x, y]), axis=0)) < len(x)
 
     seen_rows: list[int] = []
-    orig_query = _solver._query_knn_chunked
+    orig_query = _solver._query_knn_with_shell_buf_chunked
 
-    def _spy_query(tree, pts, k_out, k_query, n_threads):
+    def _spy_query(tree, pts, k_out, k_b_stat, n_threads):
         seen_rows.append(pts.shape[0])
-        return orig_query(tree, pts, k_out, k_query, n_threads)
+        return orig_query(tree, pts, k_out, k_b_stat, n_threads)
 
-    monkeypatch.setattr(_solver, "_query_knn_chunked", _spy_query)
+    monkeypatch.setattr(_solver, "_query_knn_with_shell_buf_chunked", _spy_query)
     monkeypatch.setattr(_solver, "_KNN_CHUNK", 100_000)
     r_big = septum.segment(x, y, g, z=z, prior_cell_id=pr, backend="cpu", n_threads=2)
 
@@ -188,6 +220,6 @@ def test_peak_traced_memory_drops_without_full_knn_buffers(monkeypatch: pytest.M
         tracemalloc.stop()
     assert r.n_cells >= 360
     # tracemalloc covers Python/NumPy heap (not C++ std::vector or cKDTree C allocations).
-    # Unchunked v0.3.0 retains (N, 41) + (N, 21) + (N, 64) kNN matrices (~4,311 B/tx at N=40,000 vs ~1,702 B/tx).
+    # Unchunked v0.3.0 retains (N, 41) + (N, 21) + (N, 64) kNN matrices (~4,311 B/tx at N=40,000).
     # Keep a wide margin across Python/NumPy runner versions while still failing on unchunked v0.3.0.
     assert peak < 3_000 * n, f"peak traced memory too high: {peak / n:.1f} B/tx"
